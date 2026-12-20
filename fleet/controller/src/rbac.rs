@@ -393,6 +393,21 @@ impl RbacStore {
         Ok(rows)
     }
 
+    /// Whether `operator_id` belongs to `tenant_id`, i.e. holds at least one
+    /// role binding there. Operators are global rows, so tenant membership is
+    /// derived from role bindings. An operator with no bindings at all belongs
+    /// to the default tenant (1) — the same rule login uses to pick the
+    /// session tenant. Used to tenant-gate IAM mutations that target an
+    /// operator by id.
+    pub async fn operator_in_tenant(&self, operator_id: i64, tenant_id: i64) -> Result<bool> {
+        let tenants = self.operator_tenant_ids(operator_id).await?;
+        Ok(if tenants.is_empty() {
+            tenant_id == 1
+        } else {
+            tenants.contains(&tenant_id)
+        })
+    }
+
     /// All roles in a tenant. Used by IAM `roles` query so the UI can render
     /// a role-picker without leaking other tenants' custom roles.
     pub async fn list_roles(&self, tenant_id: i64) -> Result<Vec<RoleRow>> {

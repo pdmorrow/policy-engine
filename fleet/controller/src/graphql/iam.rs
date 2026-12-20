@@ -167,6 +167,7 @@ pub async fn resolve_me(ctx: &Context<'_>) -> Result<MeOutput> {
 }
 
 pub async fn resolve_operators(ctx: &Context<'_>) -> Result<Vec<OperatorOutput>> {
+    let principal = ctx.data::<Arc<Principal>>()?;
     let ops = ctx.data::<Arc<OperatorStore>>()?;
     let rbac = ctx.data::<Arc<RbacStore>>()?;
     let rows = ops
@@ -175,15 +176,29 @@ pub async fn resolve_operators(ctx: &Context<'_>) -> Result<Vec<OperatorOutput>>
         .map_err(|e| async_graphql::Error::new(format!("{e:#}")))?;
     let mut out = Vec::with_capacity(rows.len());
     for op in rows {
-        out.push(build_operator_output(rbac, op).await?);
+        let member = rbac
+            .operator_in_tenant(op.id, principal.tenant_id)
+            .await
+            .map_err(|e| async_graphql::Error::new(format!("{e:#}")))?;
+        if member {
+            out.push(build_operator_output(rbac, op).await?);
+        }
     }
     Ok(out)
 }
 
 pub async fn resolve_operator(ctx: &Context<'_>, id: ID) -> Result<Option<OperatorOutput>> {
+    let principal = ctx.data::<Arc<Principal>>()?;
     let ops = ctx.data::<Arc<OperatorStore>>()?;
     let rbac = ctx.data::<Arc<RbacStore>>()?;
     let oid = parse_id(&id, "operator")?;
+    let member = rbac
+        .operator_in_tenant(oid, principal.tenant_id)
+        .await
+        .map_err(|e| async_graphql::Error::new(format!("{e:#}")))?;
+    if !member {
+        return Ok(None);
+    }
     let row = ops
         .find_by_id(oid)
         .await
@@ -216,6 +231,28 @@ pub async fn resolve_roles(ctx: &Context<'_>) -> Result<Vec<RoleOutput>> {
         });
     }
     Ok(out)
+}
+
+/// Fail with "operator not found" unless operator `oid` belongs to the
+/// caller's tenant (see [`RbacStore::operator_in_tenant`]). Operators are
+/// global rows, so every resolver that targets one by id must gate on this —
+/// otherwise an `iam:write` holder in one tenant could reset passwords of,
+/// disable, or rebind operators of another. A foreign operator is reported
+/// exactly like a missing one so ids can't be enumerated across tenants.
+async fn require_operator_in_tenant(
+    rbac: &RbacStore,
+    principal: &Principal,
+    oid: i64,
+) -> Result<()> {
+    let member = rbac
+        .operator_in_tenant(oid, principal.tenant_id)
+        .await
+        .map_err(|e| async_graphql::Error::new(format!("{e:#}")))?;
+    if member {
+        Ok(())
+    } else {
+        Err(async_graphql::Error::new("operator not found"))
+    }
 }
 
 // ── Mutation resolvers ──────────────────────────────────────────────────────
@@ -256,9 +293,11 @@ pub async fn resolve_create_operator(
 }
 
 pub async fn resolve_disable_operator(ctx: &Context<'_>, id: ID) -> Result<OperatorOutput> {
+    let principal = ctx.data::<Arc<Principal>>()?;
     let ops = ctx.data::<Arc<OperatorStore>>()?;
     let rbac = ctx.data::<Arc<RbacStore>>()?;
     let oid = parse_id(&id, "operator")?;
+    require_operator_in_tenant(rbac, principal, oid).await?;
     ops.disable(oid, now_s())
         .await
         .map_err(|e| async_graphql::Error::new(format!("{e:#}")))?;
@@ -271,9 +310,11 @@ pub async fn resolve_disable_operator(ctx: &Context<'_>, id: ID) -> Result<Opera
 }
 
 pub async fn resolve_enable_operator(ctx: &Context<'_>, id: ID) -> Result<OperatorOutput> {
+    let principal = ctx.data::<Arc<Principal>>()?;
     let ops = ctx.data::<Arc<OperatorStore>>()?;
     let rbac = ctx.data::<Arc<RbacStore>>()?;
     let oid = parse_id(&id, "operator")?;
+    require_operator_in_tenant(rbac, principal, oid).await?;
     ops.enable(oid)
         .await
         .map_err(|e| async_graphql::Error::new(format!("{e:#}")))?;
@@ -290,8 +331,11 @@ pub async fn resolve_set_operator_password(
     id: ID,
     new_password: String,
 ) -> Result<bool> {
+    let principal = ctx.data::<Arc<Principal>>()?;
     let ops = ctx.data::<Arc<OperatorStore>>()?;
+    let rbac = ctx.data::<Arc<RbacStore>>()?;
     let oid = parse_id(&id, "operator")?;
+    require_operator_in_tenant(rbac, principal, oid).await?;
     ops.set_password(oid, &new_password)
         .await
         .map_err(|e| async_graphql::Error::new(format!("{e:#}")))?;
@@ -312,6 +356,9 @@ pub async fn resolve_grant_role(
     rbac.validate_role_ids_for_tenant(principal.tenant_id, &[rid])
         .await
         .map_err(|e| async_graphql::Error::new(format!("{e:#}")))?;
+    // Granting a role to another tenant's operator would give it bindings in
+    // two tenants, which locks it out of login.
+    require_operator_in_tenant(rbac, principal, oid).await?;
     rbac.grant_role(oid, rid, principal.operator_id, now_s())
         .await
         .map_err(|e| async_graphql::Error::new(format!("{e:#}")))?;
@@ -328,10 +375,15 @@ pub async fn resolve_revoke_role(
     operator_id: ID,
     role_id: ID,
 ) -> Result<OperatorOutput> {
+    let principal = ctx.data::<Arc<Principal>>()?;
     let ops = ctx.data::<Arc<OperatorStore>>()?;
     let rbac = ctx.data::<Arc<RbacStore>>()?;
     let oid = parse_id(&operator_id, "operator")?;
     let rid = parse_id(&role_id, "role")?;
+    rbac.validate_role_ids_for_tenant(principal.tenant_id, &[rid])
+        .await
+        .map_err(|e| async_graphql::Error::new(format!("{e:#}")))?;
+    require_operator_in_tenant(rbac, principal, oid).await?;
     rbac.revoke_role(oid, rid)
         .await
         .map_err(|e| async_graphql::Error::new(format!("{e:#}")))?;
@@ -476,6 +528,14 @@ mod tests {
         async fn enable_operator(&self, ctx: &Context<'_>, id: ID) -> Result<OperatorOutput> {
             resolve_enable_operator(ctx, id).await
         }
+        async fn set_operator_password(
+            &self,
+            ctx: &Context<'_>,
+            id: ID,
+            new_password: String,
+        ) -> Result<bool> {
+            resolve_set_operator_password(ctx, id, new_password).await
+        }
         async fn grant_role(
             &self,
             ctx: &Context<'_>,
@@ -516,6 +576,171 @@ mod tests {
             .data(principal)
             .finish();
         (schema, pool)
+    }
+
+    /// Two tenants: the seeded default (1) with operator "bob" holding its
+    /// viewer role, and "acme" (2) with operator "dave" holding acme's viewer
+    /// role. Returns a schema whose caller is a wildcard admin *of acme*,
+    /// plus bob's and dave's ids and acme's tenant id.
+    async fn two_tenant_harness() -> (Schema<Q, M, EmptySubscription>, SqlitePool, i64, i64, i64) {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let acme: i64 = sqlx::query_scalar(
+            "INSERT INTO tenants (slug, name, retention_s, created_at) \
+             VALUES ('acme', 'Acme', 604800, 0) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        crate::rbac::bootstrap_tenant(&pool, acme, 0).await.unwrap();
+
+        let ops = Arc::new(OperatorStore::new(pool.clone()));
+        let rbac = Arc::new(RbacStore::new(pool.clone()));
+        let bob = ops.create("bob", "bobpassword1").await.unwrap().id;
+        let default_viewer = rbac.builtin_role_id(1, BuiltInRole::Viewer).await.unwrap();
+        rbac.grant_role(bob, default_viewer, None, 0).await.unwrap();
+        let dave = ops.create("dave", "davepassword1").await.unwrap().id;
+        let acme_viewer = rbac
+            .builtin_role_id(acme, BuiltInRole::Viewer)
+            .await
+            .unwrap();
+        rbac.grant_role(dave, acme_viewer, None, 0).await.unwrap();
+
+        let mut principal = Principal::test_admin();
+        principal.tenant_id = acme;
+        principal.tenant_slug = "acme".to_string();
+        let schema = Schema::build(Q, M, EmptySubscription)
+            .data(ops)
+            .data(rbac)
+            .data(Arc::new(ApiTokenStore::new(pool.clone())))
+            .data(Arc::new(principal))
+            .finish();
+        (schema, pool, bob, dave, acme)
+    }
+
+    fn not_found(resp: async_graphql::Response) {
+        assert_eq!(
+            resp.errors.len(),
+            1,
+            "expected one error, got {:?}",
+            resp.errors
+        );
+        assert_eq!(resp.errors[0].message, "operator not found");
+    }
+
+    /// An admin of tenant "acme" cannot touch an operator that belongs only to
+    /// the default tenant: every operator-targeting mutation reports it as not
+    /// found, and nothing changes.
+    #[tokio::test]
+    async fn operator_mutations_are_tenant_scoped() {
+        let (schema, pool, bob, _dave, acme) = two_tenant_harness().await;
+        let rbac = RbacStore::new(pool.clone());
+        let acme_admin = rbac
+            .builtin_role_id(acme, BuiltInRole::Admin)
+            .await
+            .unwrap();
+        let default_viewer = rbac.builtin_role_id(1, BuiltInRole::Viewer).await.unwrap();
+
+        not_found(
+            schema
+                .execute(format!(
+                    r#"mutation {{ setOperatorPassword(id: "{bob}", newPassword: "attackerpw1") }}"#
+                ))
+                .await,
+        );
+        not_found(
+            schema
+                .execute(format!(
+                    r#"mutation {{ disableOperator(id: "{bob}") {{ id }} }}"#
+                ))
+                .await,
+        );
+        not_found(
+            schema
+                .execute(format!(
+                    r#"mutation {{ enableOperator(id: "{bob}") {{ id }} }}"#
+                ))
+                .await,
+        );
+        not_found(
+            schema
+                .execute(format!(
+                    r#"mutation {{ grantRole(operatorId: "{bob}", roleId: "{acme_admin}") {{ id }} }}"#
+                ))
+                .await,
+        );
+        // Revoking another tenant's role is refused on the role check alone.
+        let resp = schema
+            .execute(format!(
+                r#"mutation {{ revokeRole(operatorId: "{bob}", roleId: "{default_viewer}") {{ id }} }}"#
+            ))
+            .await;
+        assert_eq!(resp.errors.len(), 1, "{:?}", resp.errors);
+
+        // Nothing changed: bob's password, status and roles are intact.
+        let ops = OperatorStore::new(pool);
+        assert!(ops
+            .verify_password("bob", "bobpassword1")
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(rbac.operator_tenant_ids(bob).await.unwrap(), vec![1]);
+        assert_eq!(
+            rbac.operator_role_ids(bob).await.unwrap(),
+            vec![default_viewer]
+        );
+    }
+
+    /// The operators list and single-operator lookup only show the caller's
+    /// tenant.
+    #[tokio::test]
+    async fn operator_queries_are_tenant_scoped() {
+        let (schema, _pool, bob, dave, _acme) = two_tenant_harness().await;
+        let data = ok(schema.execute("{ operators { id username } }").await);
+        let names: Vec<&str> = data["operators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["username"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["dave"]);
+
+        let data = ok(schema
+            .execute(format!(r#"{{ operator(id: "{bob}") {{ id }} }}"#))
+            .await);
+        assert!(data["operator"].is_null());
+        let data = ok(schema
+            .execute(format!(r#"{{ operator(id: "{dave}") {{ username }} }}"#))
+            .await);
+        assert_eq!(data["operator"]["username"], "dave");
+    }
+
+    /// Operators of the caller's own tenant remain fully manageable.
+    #[tokio::test]
+    async fn own_tenant_operator_still_manageable() {
+        let (schema, pool, _bob, dave, acme) = two_tenant_harness().await;
+        let rbac = RbacStore::new(pool.clone());
+        let acme_admin = rbac
+            .builtin_role_id(acme, BuiltInRole::Admin)
+            .await
+            .unwrap();
+
+        ok(schema
+            .execute(format!(
+                r#"mutation {{ setOperatorPassword(id: "{dave}", newPassword: "newdavepw1") }}"#
+            ))
+            .await);
+        ok(schema
+            .execute(format!(
+                r#"mutation {{ grantRole(operatorId: "{dave}", roleId: "{acme_admin}") {{ id }} }}"#
+            ))
+            .await);
+        ok(schema
+            .execute(format!(
+                r#"mutation {{ disableOperator(id: "{dave}") {{ id }} }}"#
+            ))
+            .await);
+        assert_eq!(rbac.operator_tenant_ids(dave).await.unwrap(), vec![acme]);
     }
 
     fn ok(resp: async_graphql::Response) -> serde_json::Value {
