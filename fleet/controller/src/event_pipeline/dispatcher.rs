@@ -161,8 +161,7 @@ impl AlertDispatcher {
         let receiver_ids: Vec<i64> = serde_json::from_str(&rule.receiver_ids)
             .context("corrupt receiver_ids on alert_rule")?;
         let all_receivers = store.list_receivers().await?;
-        let by_id: HashMap<i64, Receiver> =
-            all_receivers.into_iter().map(|r| (r.id, r)).collect();
+        let by_id: HashMap<i64, Receiver> = all_receivers.into_iter().map(|r| (r.id, r)).collect();
 
         let active_silences = store
             .list_silences(Some(notification.at_ns / 1_000_000_000))
@@ -179,9 +178,7 @@ impl AlertDispatcher {
             for rid in &receiver_ids {
                 match by_id.get(rid) {
                     Some(receiver) => self.enqueue_job(receiver, &payload),
-                    None => log::warn!(
-                        "dispatcher: receiver id={rid} not found, skipping"
-                    ),
+                    None => log::warn!("dispatcher: receiver id={rid} not found, skipping"),
                 }
             }
         }
@@ -278,12 +275,19 @@ async fn send_with_retry(
 ) -> DeliveryOutcome {
     for attempt in 1..=config.max_attempts {
         match notifier.send(receiver, payload).await {
-            Ok(()) => return DeliveryOutcome { attempts: attempt, ok: true },
+            Ok(()) => {
+                return DeliveryOutcome {
+                    attempts: attempt,
+                    ok: true,
+                }
+            }
             Err(e) => {
                 if attempt == config.max_attempts {
                     log::warn!(
                         "dispatcher: receiver id={} kind={} exhausted {} attempts: {e:#}",
-                        receiver.id, receiver.kind, config.max_attempts
+                        receiver.id,
+                        receiver.kind,
+                        config.max_attempts
                     );
                     return DeliveryOutcome {
                         attempts: attempt,
@@ -295,7 +299,10 @@ async fn send_with_retry(
             }
         }
     }
-    DeliveryOutcome { attempts: config.max_attempts, ok: false }
+    DeliveryOutcome {
+        attempts: config.max_attempts,
+        ok: false,
+    }
 }
 
 fn build_payload(rule: &AlertRule, n: &Notification) -> NotificationPayload {
@@ -498,7 +505,11 @@ mod tests {
 
         let mock2 = Arc::clone(&mock);
         let delivered = wait_for(|| mock2.call_count() >= 3, Duration::from_secs(2)).await;
-        assert!(delivered, "expected 3 attempts (2 fail + 1 success), got {}", mock.call_count());
+        assert!(
+            delivered,
+            "expected 3 attempts (2 fail + 1 success), got {}",
+            mock.call_count()
+        );
     }
 
     #[tokio::test]
@@ -512,7 +523,11 @@ mod tests {
 
         let mock2 = Arc::clone(&mock);
         let exhausted = wait_for(|| mock2.call_count() >= 3, Duration::from_secs(2)).await;
-        assert!(exhausted, "expected max_attempts=3 calls, got {}", mock.call_count());
+        assert!(
+            exhausted,
+            "expected max_attempts=3 calls, got {}",
+            mock.call_count()
+        );
     }
 
     #[tokio::test]
@@ -531,7 +546,11 @@ mod tests {
         assert!(out.history_id.is_some());
         // Give the worker a moment, then assert no calls.
         time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(mock.call_count(), 0, "webhook must not be called for unknown kind");
+        assert_eq!(
+            mock.call_count(),
+            0,
+            "webhook must not be called for unknown kind"
+        );
     }
 
     #[tokio::test]

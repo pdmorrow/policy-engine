@@ -128,7 +128,10 @@ impl AlertPipelineMetrics {
     /// dispatcher construction time.
     pub fn register_provider_queue(&self, kind: &str) -> Arc<AtomicU64> {
         let mut g = self.queue_depths.lock().unwrap();
-        Arc::clone(g.entry(kind.to_string()).or_insert_with(|| Arc::new(AtomicU64::new(0))))
+        Arc::clone(
+            g.entry(kind.to_string())
+                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+        )
     }
 
     pub fn render(&self, tenant_slug: &str) -> String {

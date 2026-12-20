@@ -142,13 +142,11 @@ impl OperatorStore {
         // Non-fatal — a failure here never prevents a successful login.
         if hash_is_stale(&parsed) {
             if let Ok(new_hash) = hash_password(password) {
-                let _ = sqlx::query(
-                    "UPDATE operators SET password_hash = ? WHERE id = ?",
-                )
-                .bind(&new_hash)
-                .bind(operator.id)
-                .execute(&self.pool)
-                .await;
+                let _ = sqlx::query("UPDATE operators SET password_hash = ? WHERE id = ?")
+                    .bind(&new_hash)
+                    .bind(operator.id)
+                    .execute(&self.pool)
+                    .await;
             }
         }
 
@@ -249,7 +247,11 @@ fn hash_is_stale(parsed: &PasswordHash<'_>) -> bool {
     let get = |key: &str| -> Option<u32> {
         s.split(',').find_map(|pair| {
             let (k, v) = pair.split_once('=')?;
-            if k == key { v.parse().ok() } else { None }
+            if k == key {
+                v.parse().ok()
+            } else {
+                None
+            }
         })
     };
     match (get("m"), get("t"), get("p")) {
@@ -401,7 +403,10 @@ mod tests {
             Params::new(8 * 1024, 1, 1, None).unwrap(),
         );
         let salt = SaltString::generate(&mut OsRng);
-        let cheap_hash = cheap.hash_password(b"mypassword", &salt).unwrap().to_string();
+        let cheap_hash = cheap
+            .hash_password(b"mypassword", &salt)
+            .unwrap()
+            .to_string();
 
         sqlx::query(
             "INSERT INTO operators (username, password_hash, created_at) VALUES ('upgtest', ?, 0)",
@@ -424,11 +429,18 @@ mod tests {
                 .await
                 .unwrap();
 
-        assert_ne!(new_hash, cheap_hash, "stored hash must be upgraded after verify");
+        assert_ne!(
+            new_hash, cheap_hash,
+            "stored hash must be upgraded after verify"
+        );
 
         // Upgraded hash must still accept the original password.
         assert!(
-            store.verify_password("upgtest", "mypassword").await.unwrap().is_some(),
+            store
+                .verify_password("upgtest", "mypassword")
+                .await
+                .unwrap()
+                .is_some(),
             "upgraded hash must still verify"
         );
     }
@@ -436,7 +448,8 @@ mod tests {
     #[test]
     fn hash_is_stale_detects_wrong_algorithm() {
         // argon2d is not our preferred algorithm.
-        let hash_str = "$argon2d$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$rj3iA9hxYsNvz5dXyKMaTQ";
+        let hash_str =
+            "$argon2d$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$rj3iA9hxYsNvz5dXyKMaTQ";
         let parsed = PasswordHash::new(hash_str).unwrap();
         assert!(hash_is_stale(&parsed));
     }
@@ -458,7 +471,10 @@ mod tests {
     #[test]
     fn hash_is_stale_accepts_current_defaults() {
         let salt = SaltString::generate(&mut OsRng);
-        let h = Argon2::default().hash_password(b"x", &salt).unwrap().to_string();
+        let h = Argon2::default()
+            .hash_password(b"x", &salt)
+            .unwrap()
+            .to_string();
         let parsed = PasswordHash::new(&h).unwrap();
         assert!(!hash_is_stale(&parsed));
     }
