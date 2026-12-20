@@ -7,7 +7,9 @@
  * Parse packet and extract 5-tuple flow key.
  * Handles Ethernet framing (including single VLAN tag) then delegates L3/L4
  * parsing to the shared parse_l3l4() helper in policy_common.h.
- * Returns L4 header byte offset on success, -1 on error.
+ * Returns L4 header byte offset on success, or one of PARSE_NOT_IP /
+ * PARSE_NONFIRST_FRAG / PARSE_MALFORMED (see policy_common.h).  A truncated
+ * Ethernet or VLAN header is PARSE_NOT_IP: no IP header can follow it.
  */
 static __always_inline int tc_parse_packet(const struct __sk_buff *ctx,
                                            struct flow_key *key) {
@@ -18,7 +20,7 @@ static __always_inline int tc_parse_packet(const struct __sk_buff *ctx,
 
   struct ethhdr *eth = data;
   if ((void *)(eth + 1) > data_end)
-    return -1;
+    return PARSE_NOT_IP;
 
   __u16 eth_proto = bpf_ntohs(eth->h_proto);
   /* Track L3 offset as a plain scalar — pointer subtraction of pkt() registers
@@ -33,7 +35,7 @@ static __always_inline int tc_parse_packet(const struct __sk_buff *ctx,
     } *vlan = (void *)((__u8 *)data + l3_off);
 
     if ((void *)(vlan + 1) > data_end)
-      return -1;
+      return PARSE_NOT_IP;
 
     eth_proto = bpf_ntohs(vlan->inner_proto);
     l3_off += (__s32)sizeof(*vlan); /* 18 */

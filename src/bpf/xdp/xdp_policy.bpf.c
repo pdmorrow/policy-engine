@@ -1108,8 +1108,9 @@ int xdp_policy_main(struct xdp_md *ctx) {
   update_l3_proto_stats(stats, eth_proto, pkt_len);
 
   /* Parse packet to extract flow key.
-   * Returns >= 0 (L4 offset) on success, PARSE_NONFIRST_FRAG (-2) for a
-   * non-first IP fragment, or -1 on a genuine parse error. */
+   * Returns >= 0 (L4 offset) on success, PARSE_NONFIRST_FRAG for a non-first
+   * IP fragment, PARSE_MALFORMED for a truncated/invalid IPv4/IPv6 header, or
+   * PARSE_NOT_IP. */
   int l4_off = parse_packet(ctx, &flow_key, l3_off, eth_proto);
 
   if (l4_off == PARSE_NONFIRST_FRAG) {
@@ -1119,12 +1120,15 @@ int xdp_policy_main(struct xdp_md *ctx) {
     if (stats)
       stats->fragments++;
     l4_off = 0;
+  } else if (l4_off == PARSE_MALFORMED) {
+    /* Malformed IPv4/IPv6: drop before policy, whatever the default action.
+     * Passing it would let a first fragment too short for its TCP/UDP header
+     * (RFC 1858) reach reassembly with its ports never checked. */
+    stats->parse_errors++;
+    return XDP_DROP;
   } else if (l4_off < 0) {
     if (stats) {
-      if (eth_proto == ETH_P_IP || eth_proto == ETH_P_IPV6) {
-        /* Valid IP ethertype but failed to parse L4 — malformed IP packet */
-        stats->parse_errors++;
-      } else if (is_bum_traffic(eth)) {
+      if (is_bum_traffic(eth)) {
         stats->bum_packets++;
       } else {
         stats->non_ip_unicast++;
