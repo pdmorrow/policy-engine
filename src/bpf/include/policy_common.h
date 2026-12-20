@@ -1173,6 +1173,16 @@ struct mac_rule_entry {
 } __attribute__((packed));
 
 /*
+ * The packet's L2 addresses, copied to the stack so they can be handed to
+ * the (global) per-rule lookup predicate in one pointer argument.  Stack only;
+ * not a map value.
+ */
+struct pkt_macs {
+  __u8 src[6];
+  __u8 dst[6];
+};
+
+/*
  * L4 match rule — terminal entry at the bottom of the two-level LPM lookup.
  * Contains match criteria (protocol, ports) and the ordered policy actions.
  * sni_match_type != SNI_MATCH_NONE triggers the SNI tail call path.
@@ -1239,8 +1249,8 @@ static __always_inline int match_l4(const struct flow_key *pkt,
  * any address.  Callers guard with `rule->mac_match_flags != 0` before
  * doing the sidecar map lookup, so the common no-MAC case has zero overhead.
  *
- * Marked __always_inline so it is inlined into the __noinline lookup_policy_v2
- * / tc_lookup_policy_v2 subprograms, where the pointer types are known.
+ * Marked __always_inline so it is inlined into the check_mac_rule_xdp /
+ * check_mac_rule_tc subprograms, where the pointer types are known.
  */
 static __always_inline int match_mac(const __u8 *pkt_src, const __u8 *pkt_dst,
                                      __u8 mac_match_flags,

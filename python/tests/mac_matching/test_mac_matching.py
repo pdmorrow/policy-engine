@@ -25,6 +25,9 @@ Tests cover:
 
   Combined src+dst MAC matching
   - Rule requires both src and dst MAC to match — only fires when both match
+
+  Fallthrough
+  - A more specific rule whose MAC doesn't match doesn't shadow a broader rule
 """
 
 import logging
@@ -720,4 +723,139 @@ class TestMacRuleStats:
         )
         assert packet_count == 0, (
             f"Expected 0 packets for non-matching MAC rule, got {packet_count}"
+        )
+
+
+class TestMacMismatchFallsThrough:
+    """A rule whose MAC criteria don't match must not shadow broader rules.
+
+    The datapath picks the most specific (src, dst) prefix entry with a
+    matching rule.  It used to stop at the first entry whose rules matched on
+    proto/ports alone, then reject them on MAC and PASS the packet (and cache
+    the PASS), skipping broader prefixes and the default action entirely.
+    """
+
+    def test_ingress_wrong_mac_specific_rule_does_not_shadow_broader_drop(
+        self,
+        nodes,
+        policy_client,
+        attached_ingress,
+        clean_ingress_rules,
+        server_interface,
+        client_ip_v4,
+        client_network_v4,
+        nmap_installed,
+    ):
+        """Client /32 PASS rule on a wrong src_mac; client subnet DROP rule.
+
+        The /32 rule doesn't apply (MAC mismatch), so the subnet DROP must.
+        """
+        client = nodes["client"]
+        assert not client_network_v4.endswith("/32"), "need a subnet wider than /32"
+
+        specific = AddRuleOptions(
+            interface=attached_ingress,
+            src=f"{client_ip_v4}/32",
+            actions=[("pass", 0)],
+            rule_id=98060,
+            src_mac="de:ad:be:ef:00:06",
+        )
+        result = policy_client.add_rule(specific, direction="ingress")
+        assert result.success, f"Failed to add /32 wrong-MAC rule: {result.message}"
+        broader = AddRuleOptions(
+            interface=attached_ingress,
+            src=client_network_v4,
+            actions=[("drop", 0)],
+            rule_id=98061,
+        )
+        result = policy_client.add_rule(broader, direction="ingress")
+        assert result.success, f"Failed to add subnet DROP rule: {result.message}"
+
+        initial_drops = policy_client.get_stats(
+            server_interface.if_name, direction="ingress"
+        ).global_stats.policy_drops
+
+        packets_to_send = 5
+        send_tcp_syn(
+            client,
+            client_ip_v4.__class__(str(server_interface.get_ip_address())),
+            dest_port=9999,
+            count=packets_to_send,
+        )
+        time.sleep(0.5)
+
+        drops_delta = (
+            policy_client.get_stats(
+                server_interface.if_name, direction="ingress"
+            ).global_stats.policy_drops
+            - initial_drops
+        )
+        logger.info(
+            f"Ingress MAC fallthrough: sent={packets_to_send}, policy_drops={drops_delta}"
+        )
+        assert drops_delta >= packets_to_send, (
+            f"Expected the subnet DROP rule to apply to all {packets_to_send} "
+            f"packets once the /32 rule's MAC didn't match, got {drops_delta} drops"
+        )
+
+    def test_egress_wrong_mac_specific_rule_does_not_shadow_broader_drop(
+        self,
+        nodes,
+        policy_client,
+        attached_egress,
+        clean_egress_rules,
+        server_interface,
+        server_ip_v4,
+        server_network_v4,
+        client_ip_v4,
+        nmap_installed_server,
+    ):
+        """Egress mirror: server /32 PASS rule on a wrong src_mac; subnet DROP."""
+        server = nodes["server"]
+        assert not server_network_v4.endswith("/32"), "need a subnet wider than /32"
+
+        specific = AddRuleOptions(
+            interface=attached_egress,
+            src=f"{server_ip_v4}/32",
+            actions=[("pass", 0)],
+            rule_id=98062,
+            src_mac="de:ad:be:ef:00:07",
+        )
+        result = policy_client.add_rule(specific, direction="egress")
+        assert result.success, f"Failed to add /32 wrong-MAC rule: {result.message}"
+        broader = AddRuleOptions(
+            interface=attached_egress,
+            src=server_network_v4,
+            actions=[("drop", 0)],
+            rule_id=98063,
+        )
+        result = policy_client.add_rule(broader, direction="egress")
+        assert result.success, f"Failed to add subnet DROP rule: {result.message}"
+
+        initial_drops = policy_client.get_stats(
+            server_interface.if_name, direction="egress"
+        ).global_stats.policy_drops
+
+        packets_to_send = 5
+        send_tcp_syn(
+            server,
+            client_ip_v4,
+            dest_port=9999,
+            count=packets_to_send,
+            interface=server_interface.if_name,
+        )
+        time.sleep(0.5)
+
+        drops_delta = (
+            policy_client.get_stats(
+                server_interface.if_name, direction="egress"
+            ).global_stats.policy_drops
+            - initial_drops
+        )
+        logger.info(
+            f"Egress MAC fallthrough: sent={packets_to_send}, policy_drops={drops_delta}"
+        )
+        assert drops_delta >= packets_to_send, (
+            f"Expected the subnet DROP rule to apply to all {packets_to_send} "
+            f"packets once the /32 rule's MAC didn't match, got {drops_delta} drops"
         )
