@@ -130,11 +130,13 @@ struct {
 
 /*
  * Bytes pulled into the linear head before re-parsing a packet whose headers
- * looked truncated.  Covers the longest chain parse_l3l4 reads: Ethernet +
- * VLAN (18) + IPv4 with full options (60) + TCP header (20) = 98, and
- * Ethernet + VLAN + IPv6 + Fragment header + TCP (86).
+ * looked truncated (capped at skb->len).  Covers the longest chain the parser
+ * reads: Ethernet + VLAN (18) + IPv4 with full options (60) + TCP header (20)
+ * = 98, and Ethernet + VLAN + IPv6 with IPV6_MAX_HDR_CHAIN bytes of extension
+ * headers + TCP.  Only a parse failure pays for the pull, and the stack builds
+ * extension headers into the linear head anyway, so it rarely copies.
  */
-#define TC_PARSE_PULL_LEN 128
+#define TC_PARSE_PULL_LEN (18 + IPV6_MAX_HDR_CHAIN + 20)
 
 /*
  * Scratch space for per-packet metadata (used by tail call chain).
@@ -685,8 +687,8 @@ int tc_policy_egress(struct __sk_buff *ctx) {
   if (l4_off == PARSE_MALFORMED) {
     /* Egress skbs can be non-linear: data_end covers only the linear head, so
      * headers that are merely not linear look truncated.  Pull enough for the
-     * largest header chain parse_l3l4 reads (VLAN + IPv4 with options + TCP)
-     * and parse again.  Only reached on a parse failure, never on the hot
+     * header chain the parser reads (see TC_PARSE_PULL_LEN) and parse
+     * again.  Only reached on a parse failure, never on the hot
      * path; the pull invalidates packet pointers, and none are held here. */
     __u32 want = ctx->len < TC_PARSE_PULL_LEN ? ctx->len : TC_PARSE_PULL_LEN;
     if (bpf_skb_pull_data(ctx, want) == 0)
