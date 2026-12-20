@@ -658,16 +658,23 @@ pub trait ControllerStore: Send + Sync {
 
     // ── Issued certs (for decommission / cert query) ──
     //
-    // `node_certs` stores the *initial enrollment* credentials blob
-    // (`key_pem + cert_pem` concatenated) so a still-polling agent can fetch
-    // them via `CheckEnrollmentStatus`. It is **not** refreshed by
-    // [`NodeRegistry::renew_cert`] — renewed credentials are delivered
-    // directly in the `RenewClientCert` response and the agent already
-    // holds the matching private key. After enrollment the only consumer
+    // `node_certs` stores the *initial enrollment* certificate (cert PEM
+    // only — the private key never leaves the agent) so a still-polling
+    // agent can fetch it via `CheckEnrollmentStatus`. It is **not** refreshed
+    // by [`NodeRegistry::renew_cert`] — renewed certs are delivered directly
+    // in the `RenewClientCert` response. After enrollment the only consumer
     // is operator-driven cert export, where "current cert" is read from
     // the renewer-aware [`NodeRecord::cert_serial`] instead.
     async fn store_node_cert_pem(&self, node_id: &str, cert_pem: &str) -> Result<()>;
     async fn get_node_cert_pem(&self, node_id: &str) -> Result<Option<String>>;
+
+    // ── Pending enrollment CSRs ──
+    //
+    // The agent's CSR, held from `RequestEnrollment` until approval signs it.
+    // Overwritten if the node re-submits while still pending.
+    async fn store_enrollment_csr(&self, node_id: &str, csr_pem: &str) -> Result<()>;
+    async fn get_enrollment_csr(&self, node_id: &str) -> Result<Option<String>>;
+    async fn delete_enrollment_csr(&self, node_id: &str) -> Result<()>;
 
     // ── Audit log ──
     async fn append_audit(&self, entry: NewAuditEntry) -> Result<()>;

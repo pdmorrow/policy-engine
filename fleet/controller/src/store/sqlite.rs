@@ -226,6 +226,11 @@ impl ControllerStore for SqliteControllerStore {
             .execute(&self.pool)
             .await
             .context("Failed to delete node cert")?;
+        sqlx::query("DELETE FROM enrollment_csrs WHERE node_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .context("Failed to delete node enrollment CSR")?;
         sqlx::query("DELETE FROM nodes WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
@@ -1386,6 +1391,38 @@ impl ControllerStore for SqliteControllerStore {
             .context("Failed to get node cert PEM")
     }
 
+    // ── Pending enrollment CSRs ──────────────────────────────────────────────
+
+    async fn store_enrollment_csr(&self, node_id: &str, csr_pem: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO enrollment_csrs (node_id, csr_pem) VALUES (?, ?) \
+             ON CONFLICT(node_id) DO UPDATE SET csr_pem = excluded.csr_pem",
+        )
+        .bind(node_id)
+        .bind(csr_pem)
+        .execute(&self.pool)
+        .await
+        .context("Failed to store enrollment CSR")?;
+        Ok(())
+    }
+
+    async fn get_enrollment_csr(&self, node_id: &str) -> Result<Option<String>> {
+        sqlx::query_scalar("SELECT csr_pem FROM enrollment_csrs WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_optional(&self.pool)
+            .await
+            .context("Failed to get enrollment CSR")
+    }
+
+    async fn delete_enrollment_csr(&self, node_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM enrollment_csrs WHERE node_id = ?")
+            .bind(node_id)
+            .execute(&self.pool)
+            .await
+            .context("Failed to delete enrollment CSR")?;
+        Ok(())
+    }
+
     // ── Audit log ────────────────────────────────────────────────────────────
 
     async fn append_audit(&self, entry: NewAuditEntry) -> Result<()> {
@@ -1818,6 +1855,45 @@ mod tests {
             .await
             .unwrap();
         (store, dir)
+    }
+
+    /// Migration 0002 strips controller-generated private keys from
+    /// `node_certs` rows written by earlier versions (`key_pem + cert_pem`),
+    /// keeping the cert; cert-only rows are left untouched. Re-applies the
+    /// migration SQL on top of a migrated DB (it is idempotent).
+    #[tokio::test]
+    async fn migration_0002_strips_stored_private_keys() {
+        let (store, _dir) = temp_store().await;
+        store.upsert_node(&sample_node("old")).await.unwrap();
+        store.upsert_node(&sample_node("new")).await.unwrap();
+        let cert = "-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n";
+        let legacy =
+            format!("-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n{cert}");
+        store.store_node_cert_pem("old", &legacy).await.unwrap();
+        store.store_node_cert_pem("new", cert).await.unwrap();
+
+        sqlx::raw_sql(include_str!("../../migrations/0002_enrollment_csr.sql"))
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        assert_eq!(store.get_node_cert_pem("old").await.unwrap().unwrap(), cert);
+        assert_eq!(store.get_node_cert_pem("new").await.unwrap().unwrap(), cert);
+    }
+
+    #[tokio::test]
+    async fn enrollment_csr_round_trip_and_node_delete() {
+        let (store, _dir) = temp_store().await;
+        store.upsert_node(&sample_node("n1")).await.unwrap();
+        assert!(store.get_enrollment_csr("n1").await.unwrap().is_none());
+        store.store_enrollment_csr("n1", "CSR-A").await.unwrap();
+        store.store_enrollment_csr("n1", "CSR-B").await.unwrap();
+        assert_eq!(
+            store.get_enrollment_csr("n1").await.unwrap().as_deref(),
+            Some("CSR-B")
+        );
+        store.delete_node("n1").await.unwrap();
+        assert!(store.get_enrollment_csr("n1").await.unwrap().is_none());
     }
 
     fn sample_node(id: &str) -> NodeRecord {
