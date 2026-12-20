@@ -109,6 +109,7 @@ pub async fn resolve_create_api_token(
         rbac.validate_role_ids_for_tenant(principal.tenant_id, &parsed_role_ids)
             .await
             .map_err(|e| async_graphql::Error::new(format!("{e:#}")))?;
+        crate::graphql::iam::require_roles_within_caller(rbac, principal, &parsed_role_ids).await?;
     }
 
     let expires = expires_at.map(|t| t.timestamp());
@@ -320,5 +321,55 @@ mod tests {
             )
             .await;
         assert!(!resp.errors.is_empty(), "unknown role id must error");
+    }
+
+    /// A `token:write` holder without `*:*` (the built-in security-admin)
+    /// must not be able to mint a token bound to the admin role, and no
+    /// token row may be left behind when the mint is refused.
+    #[tokio::test]
+    async fn security_admin_cannot_mint_admin_token() {
+        use crate::rbac::BuiltInRole;
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let rbac = Arc::new(RbacStore::new(pool.clone()));
+        let admin = rbac.builtin_role_id(1, BuiltInRole::Admin).await.unwrap();
+        let viewer = rbac.builtin_role_id(1, BuiltInRole::Viewer).await.unwrap();
+        let sec = rbac
+            .builtin_role_id(1, BuiltInRole::SecurityAdmin)
+            .await
+            .unwrap();
+        let perms = rbac.permissions_for_roles(&[sec]).await.unwrap();
+        let schema = Schema::build(Q, M, EmptySubscription)
+            .data(Arc::new(ApiTokenStore::new(pool.clone())))
+            .data(rbac)
+            .data(Arc::new(Principal::from_test_parts(perms)))
+            .finish();
+
+        let resp = schema
+            .execute(format!(
+                r#"mutation {{ createApiToken(name: "root", roleIds: ["{admin}"]) {{ plaintext }} }}"#
+            ))
+            .await;
+        assert!(!resp.errors.is_empty(), "admin mint must be refused");
+        assert!(
+            resp.errors[0]
+                .message
+                .contains("cannot grant permissions you do not hold"),
+            "{}",
+            resp.errors[0].message
+        );
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "no token may be minted when the grant is refused");
+
+        ok_data(
+            schema
+                .execute(format!(
+                    r#"mutation {{ createApiToken(name: "grafana", roleIds: ["{viewer}"]) {{ plaintext }} }}"#
+                ))
+                .await,
+        );
     }
 }
