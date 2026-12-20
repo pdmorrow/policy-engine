@@ -21,6 +21,7 @@ and are pushed to the chosen node by the sender fixtures below.
 
 import base64
 import logging
+import subprocess
 import time
 from pathlib import Path
 from typing import Callable, Iterator, Union
@@ -60,6 +61,9 @@ s.listen(128)
 while True:
     try:
         c, _ = s.accept()
+        # Bounded so a flow whose data/FIN the policy drops (a cached DROP
+        # verdict) can't wedge this single-threaded loop for the whole suite.
+        c.settimeout(2.0)
         try:
             c.recv(4096)
         except OSError:
@@ -69,6 +73,12 @@ while True:
         break
 """
 _LISTENER_REMOTE = "/usr/local/bin/sni_tcp_listener.py"
+
+# Tests pin sender source ports in this range (--src-port) to get distinct,
+# repeatable 5-tuples.  It is reserved from the sender node's ephemeral
+# allocator so an earlier connection (e.g. one still in TIME_WAIT) can't hold
+# a pinned port and make bind() fail with EADDRINUSE.
+_PINNED_SRC_PORTS = "50000-50999"
 
 
 # ============================================================================
@@ -304,6 +314,24 @@ def _push_script(node, local_path: Path, remote_path: str) -> None:
     )
 
 
+def _reserve_pinned_src_ports(node) -> None:
+    node.ssh_command(
+        f"sudo sysctl -qw net.ipv4.ip_local_reserved_ports={_PINNED_SRC_PORTS}"
+    )
+
+
+def _run_sender(node, cmd: str) -> str:
+    """Run a sender script, putting its stderr into the error on failure."""
+    try:
+        return node.ssh_command(cmd, timeout=15)
+    except subprocess.CalledProcessError as e:
+        raise AssertionError(
+            f"sender failed (exit {e.returncode}): {cmd}\n"
+            f"stdout: {(e.output or '').strip()}\n"
+            f"stderr: {(e.stderr or '').strip()}"
+        ) from e
+
+
 def _push_inline(node, content: str, remote_path: str) -> None:
     encoded = base64.b64encode(content.encode()).decode()
     node.ssh_command(
@@ -366,6 +394,7 @@ def tls_sender(nodes, scapy_installed) -> Iterator[Callable]:
     """
     server = nodes["server"]
     _push_script(server, _TLS_SCRIPT_LOCAL, _TLS_SCRIPT_REMOTE)
+    _reserve_pinned_src_ports(server)
 
     def _send(
         target_ip,
@@ -380,7 +409,7 @@ def tls_sender(nodes, scapy_installed) -> Iterator[Callable]:
             cmd += f" --pad-to {pad_to}"
         if src_port:
             cmd += f" --src-port {src_port}"
-        out = server.ssh_command(cmd, timeout=15)
+        out = _run_sender(server, cmd)
         logger.info(f"tls_sni_send: {out.strip()}")
         return out
 
@@ -395,6 +424,7 @@ def quic_sender(nodes, aioquic_installed) -> Iterator[Callable]:
     """
     server = nodes["server"]
     _push_script(server, _QUIC_SCRIPT_LOCAL, _QUIC_SCRIPT_REMOTE)
+    _reserve_pinned_src_ports(server)
 
     def _send(
         target_ip,
@@ -410,7 +440,7 @@ def quic_sender(nodes, aioquic_installed) -> Iterator[Callable]:
         )
         if src_port:
             cmd += f" --src-port {src_port}"
-        out = server.ssh_command(cmd, timeout=15)
+        out = _run_sender(server, cmd)
         logger.info(f"quic_sni_send: {out.strip()}")
         return out
 
@@ -427,6 +457,7 @@ def quic_sender_ingress(nodes, install_packages) -> Iterator[Callable]:
     install_packages("client", ["python3-aioquic"])
     client = nodes["client"]
     _push_script(client, _QUIC_SCRIPT_LOCAL, _QUIC_SCRIPT_REMOTE)
+    _reserve_pinned_src_ports(client)
 
     def _send(
         target_ip,
@@ -442,7 +473,7 @@ def quic_sender_ingress(nodes, install_packages) -> Iterator[Callable]:
         )
         if src_port:
             cmd += f" --src-port {src_port}"
-        out = client.ssh_command(cmd, timeout=15)
+        out = _run_sender(client, cmd)
         logger.info(f"quic_sni_send (ingress): {out.strip()}")
         return out
 
