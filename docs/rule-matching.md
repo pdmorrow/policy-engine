@@ -154,6 +154,14 @@ Both levels use ancestor walking (up to `MAX_LPM_ANCESTORS = 8`), so a packet
 from `10.1.2.3` will match rules for `10.1.2.0/24`, `10.1.0.0/16`,
 `10.0.0.0/8`, and `0.0.0.0/0` in order of specificity.
 
+The walk stops at the most specific (source, destination) entry holding a rule
+that matches on everything decidable there — protocol, ports, QUIC version and
+MAC. An entry whose rules match only on protocol/ports but fail a MAC or QUIC
+version criterion is skipped, so the packet continues to broader prefixes and,
+failing those, the default action. SNI is decided later by the inspector, so a
+rule with an `sni` criterion counts as a match for this purpose; see
+[When no SNI rule matches](#when-no-sni-rule-matches).
+
 The `l4_rule` struct is kept at **96 bytes**. MAC fields live in a separate
 sidecar map (see [MAC matching](#mac-matching)) rather than inline, to avoid
 exceeding the BPF branch-range limit (±32 767 instructions) in the
@@ -455,6 +463,26 @@ tail-call targets (XDP slot 0, TC slot 0). The main program queues every rule
 whose `sni_match_type != SNI_MATCH_NONE` into `pkt_scratch.sni_pending[]`, then
 tail-calls the inspector once. The inspector parses the ClientHello once and
 checks each pending rule's SNI pattern in turn.
+
+#### When no SNI rule matches
+
+SNI rules that don't match the ClientHello don't apply. Once the inspector has
+parsed a ClientHello and none of the queued SNI rules matched:
+
+- if a non-SNI rule in the same entry matched (and didn't drop), the flow
+  passes;
+- otherwise the flow gets what the rest of the policy says — the most specific
+  broader entry with a matching non-SNI rule (DROP if any such rule there
+  drops), else the interface default action. This is what makes an SNI
+  allow-list work: `PASS sni=allowed.example` in front of a broader `DROP`
+  (or default DROP) drops every other SNI. Only PASS/DROP is taken from that
+  fallback rule; its LOG / INSPECT actions don't fire for the flow.
+
+The verdict is cached (`SNI_VERDICT_TTL_NS`). Segments before the ClientHello
+(SYN, ACK, …) are passed without caching, since the SNI isn't known yet.
+
+QUIC differs today: the userspace inspector writes PASS when no SNI rule
+matches.
 
 #### `match_sni_in_packet`
 

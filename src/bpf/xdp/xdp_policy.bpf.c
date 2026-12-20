@@ -206,7 +206,8 @@ static __noinline __u8 check_mac_rule_xdp(const __u8 *pkt_src,
  * sni_pending[] holds all L4-matching SNI rules collected by the main program.
  * xdp_sni_inspect processes them one at a time via chained tail calls:
  *   sni_idx < sni_count  → check sni_pending[sni_idx], bump idx and re-call on
- * mismatch sni_idx >= sni_count → exhausted, return XDP_PASS
+ *                          mismatch
+ *   sni_idx >= sni_count → exhausted, see XDP_SNI_EXHAUSTED
  */
 struct pkt_meta {
   struct flow_key flow;                               /* 40 bytes */
@@ -226,6 +227,11 @@ struct pkt_meta {
   __u32 fc_verdict; /* XDP return code to pass through */
   __u32 fc_action;  /* ACTION_PASS / ACTION_DROP / etc. */
   __u64 fc_rule_id; /* matched rule id (or 0) */
+  /* SNI no-match fallback inputs — see XDP_SNI_EXHAUSTED */
+  __u64 sni_l4_rule_id; /* non-SNI rule that matched (and passed) in the same
+                           dst entry, or 0 — set by xdp_fill_sni_meta */
+  __u8 sni_matched;     /* non-zero once a queued SNI rule matched */
+  __u8 _sni_pad[7];
 };
 
 struct {
@@ -533,6 +539,63 @@ xdp_policy_write_verdict(const struct flow_key *flow, __u32 action,
 }
 
 /*
+ * Verdict for a packet whose queued SNI rules have all been tried without one
+ * dropping it.  *rule_id is the deciding rule (0 if none).
+ *
+ *   - a queued SNI rule matched (its actions ran, none dropped) → PASS
+ *   - no ClientHello parsed on this packet (SYN, ACK, …)       → PASS, and the
+ *     caller must not cache it: the SNI isn't known yet
+ *   - a non-SNI rule in the same dst entry matched              → PASS (it was
+ *     already applied by xdp_policy_main and didn't drop)
+ *   - otherwise the SNI rules simply don't apply to this flow, so it gets what
+ *     the rest of the policy says: xdp_sni_fallback (broader prefixes, then the
+ *     interface default action).  Returning PASS here instead would let any
+ *     SNI through an allow-list such as "allow sni=x" + default DROP.
+ */
+static __always_inline __u32 xdp_sni_exhausted_action(struct xdp_md *ctx,
+                                                      struct pkt_meta *meta,
+                                                      __u64 *rule_id) {
+  *rule_id = 0;
+  if (meta->sni_matched || !meta->sni_seen)
+    return ACTION_PASS;
+  if (meta->sni_l4_rule_id) {
+    *rule_id = meta->sni_l4_rule_id;
+    return ACTION_PASS;
+  }
+  struct pkt_macs macs = {};
+  void *data = (void *)(long)ctx->data;
+  const void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) <= data_end) {
+    __builtin_memcpy(macs.src, eth->h_source, sizeof(macs.src));
+    __builtin_memcpy(macs.dst, eth->h_dest, sizeof(macs.dst));
+  }
+  return xdp_sni_fallback(&meta->flow, ctx->ingress_ifindex, &macs, rule_id);
+}
+
+/*
+ * Exit xdp_sni_inspect once every queued SNI rule has been tried.  The verdict
+ * is cached only when a real ClientHello was parsed on this packet (sni_seen):
+ * caching on a pre-handshake segment would fix the flow's verdict before its
+ * SNI is known.
+ */
+#define XDP_SNI_EXHAUSTED(_ctx, _meta, _gs)                                     \
+  do {                                                                          \
+    __u64 _fb_rule_id = 0;                                                      \
+    __u32 _fb_action = xdp_sni_exhausted_action((_ctx), (_meta), &_fb_rule_id); \
+    if ((_meta)->sni_seen)                                                      \
+      xdp_sni_write_verdict(&(_meta)->flow, _fb_action, bpf_ktime_get_ns(),     \
+                            (_ctx)->ingress_ifindex);                           \
+    if (_fb_action == ACTION_DROP) {                                            \
+      update_action_stats((_gs), ACTION_DROP);                                  \
+      FLOW_CACHE_TAIL_CALL((_ctx), &(_meta)->flow, (_meta)->pkt_len,            \
+                           _fb_rule_id, ACTION_DROP, XDP_DROP);                 \
+    }                                                                           \
+    FLOW_CACHE_TAIL_CALL((_ctx), &(_meta)->flow, (_meta)->pkt_len, _fb_rule_id, \
+                         ACTION_PASS, XDP_PASS);                                \
+  } while (0)
+
+/*
  * xdp_sni_inspect — tail call program registered in xdp_dispatcher[0].
  *
  * Processes sni_pending[sni_idx] from pkt_scratch.  On an SNI mismatch (return
@@ -562,18 +625,8 @@ int xdp_sni_inspect(struct xdp_md *ctx) {
   struct global_stats *sni_gs =
       bpf_map_lookup_elem(&global_stats, &sni_ifindex);
 
-  if (meta->sni_idx >= meta->sni_count) {
-    /* All SNI rules exhausted without a match — pass through.  Seed the
-     * verdict cache so subsequent packets on this flow fast-path at L4 entry,
-     * but ONLY if at least one rule's parser observed a real ClientHello on
-     * this packet (sni_seen).  Otherwise this is a pre-handshake segment
-     * (TCP SYN, ACK, etc.) and caching PASS here would poison the cache
-     * before the real CH arrives. */
-    if (meta->sni_seen)
-      xdp_sni_write_verdict(&meta->flow, ACTION_PASS, bpf_ktime_get_ns(),
-                            ctx->ingress_ifindex);
-    FLOW_CACHE_TAIL_CALL(ctx, &meta->flow, meta->pkt_len, 0, ACTION_PASS, XDP_PASS);
-  }
+  if (meta->sni_idx >= meta->sni_count)
+    XDP_SNI_EXHAUSTED(ctx, meta, sni_gs);
 
   /* Mask idx so the verifier sees a bounded offset into sni_pending[].
    * MAX_L4_RULES = 8 = 2^3, mask = 7. */
@@ -596,6 +649,7 @@ int xdp_sni_inspect(struct xdp_md *ctx) {
       meta->sni_seen = 1; /* parser walked a real ClientHello on this packet */
     if (sni_result != 1)
       goto next_rule; /* no SNI / different SNI — try next pending rule */
+    meta->sni_matched = 1;
 
     /* SNI matched: iterate all actions of the rule in priority order,
      * mirroring process_rule_actions() for non-SNI rules. */
@@ -697,14 +751,8 @@ next_rule:
   meta->sni_idx++;
   if (meta->sni_idx < meta->sni_count)
     bpf_tail_call(ctx, &xdp_dispatcher, XDP_DISPATCHER_SNI_SLOT);
-  /* Either all rules exhausted or tail call slot not loaded — pass through.
-   * Seed the verdict cache only if at least one rule's parser proved this
-   * packet carries a real ClientHello (see comment at the top of the function
-   * for why pre-CH segments must not poison the cache). */
-  if (meta->sni_seen)
-    xdp_sni_write_verdict(&meta->flow, ACTION_PASS, bpf_ktime_get_ns(),
-                          ctx->ingress_ifindex);
-  FLOW_CACHE_TAIL_CALL(ctx, &meta->flow, meta->pkt_len, 0, ACTION_PASS, XDP_PASS);
+  /* Either all rules exhausted or tail call slot not loaded. */
+  XDP_SNI_EXHAUSTED(ctx, meta, sni_gs);
 }
 
 /*
@@ -993,7 +1041,8 @@ xdp_apply_l4_rules(struct xdp_md *ctx, struct global_stats *stats,
  */
 static __always_inline void
 xdp_fill_sni_meta(struct pkt_meta *meta, const struct flow_key *flow_key,
-                  __u32 pkt_len, int l4_off, int l3_off, __u16 eth_proto) {
+                  __u32 pkt_len, int l4_off, int l3_off, __u16 eth_proto,
+                  __u64 l4_rule_id) {
   __builtin_memcpy(&meta->flow, flow_key, sizeof(*flow_key));
   meta->pkt_len = pkt_len;
   meta->l4_off = (__u16)l4_off;
@@ -1001,6 +1050,8 @@ xdp_fill_sni_meta(struct pkt_meta *meta, const struct flow_key *flow_key,
   meta->sni_seen = 0;
   meta->l3_off = (__u16)l3_off;
   meta->eth_proto = eth_proto;
+  meta->sni_l4_rule_id = l4_rule_id;
+  meta->sni_matched = 0;
 }
 
 SEC("xdp")
@@ -1132,7 +1183,10 @@ int xdp_policy_main(struct xdp_md *ctx) {
 
   /* Lookup policy (two-level LPM: src prefix → dst prefix → L4 rules).
    * Scoped per-interface by ctx->ingress_ifindex. */
-  policy = lookup_policy_v2(&flow_key, ctx->ingress_ifindex);
+  struct pkt_macs macs;
+  __builtin_memcpy(macs.src, pkt_src_mac, sizeof(macs.src));
+  __builtin_memcpy(macs.dst, pkt_dst_mac, sizeof(macs.dst));
+  policy = lookup_policy_v2(&flow_key, ctx->ingress_ifindex, &macs, 0);
 
   if (policy) {
     /* Update rule match counter */
@@ -1173,7 +1227,8 @@ int xdp_policy_main(struct xdp_md *ctx) {
        * flow metadata the inspection program needs.  sni_count is preserved
        * (set by the rule loop above); the rest is written here on the cold
        * SNI path only. */
-      xdp_fill_sni_meta(meta, &flow_key, pkt_len, l4_off, l3_off, eth_proto);
+      xdp_fill_sni_meta(meta, &flow_key, pkt_len, l4_off, l3_off, eth_proto,
+                        fc_rule_id);
       if (flow_key.protocol == PROTO_UDP)
         bpf_tail_call(ctx, &xdp_dispatcher, XDP_DISPATCHER_QUIC_SLOT);
       else

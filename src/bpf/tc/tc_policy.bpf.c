@@ -149,7 +149,12 @@ struct tc_pkt_meta {
   __u32 fc_verdict; /* TC return code to pass through */
   __u32 fc_action;  /* ACTION_PASS / ACTION_DROP / etc. */
   __u64 fc_rule_id; /* matched rule id (or 0) */
-}; /* 200 bytes total */
+  /* SNI no-match fallback inputs — see TC_SNI_EXHAUSTED */
+  __u64 sni_l4_rule_id; /* non-SNI rule that matched (and passed) in the same
+                           dst entry, or 0 — set by tc_fill_sni_meta */
+  __u8 sni_matched;     /* non-zero once a queued SNI rule matched */
+  __u8 _sni_pad[7];
+};
 
 struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -592,12 +597,14 @@ tc_apply_l4_rules(struct __sk_buff *ctx, struct global_stats *gs,
  */
 static __always_inline void
 tc_fill_sni_meta(struct tc_pkt_meta *meta, const struct flow_key *flow_key,
-                 __u32 pkt_len, int l4_off) {
+                 __u32 pkt_len, int l4_off, __u64 l4_rule_id) {
   __builtin_memcpy(&meta->flow, flow_key, sizeof(*flow_key));
   meta->pkt_len = pkt_len;
   meta->l4_off = (__u16)l4_off;
   meta->sni_idx = 0;
   meta->sni_seen = 0;
+  meta->sni_l4_rule_id = l4_rule_id;
+  meta->sni_matched = 0;
 }
 
 SEC("tc")
@@ -723,7 +730,10 @@ int tc_policy_egress(struct __sk_buff *ctx) {
 
   /* Lookup policy (two-level LPM: src prefix → dst prefix → L4 rules).
    * Scoped per-interface by skb->ifindex (TC egress interface). */
-  policy = tc_lookup_policy_v2(&flow_key, ctx->ifindex);
+  struct pkt_macs macs;
+  __builtin_memcpy(macs.src, pkt_src_mac, sizeof(macs.src));
+  __builtin_memcpy(macs.dst, pkt_dst_mac, sizeof(macs.dst));
+  policy = tc_lookup_policy_v2(&flow_key, ctx->ifindex, &macs, 0);
 
   if (policy) {
     /* Update rule match counter */
@@ -759,7 +769,7 @@ int tc_policy_egress(struct __sk_buff *ctx) {
        * flow metadata the inspection program needs.  sni_count is preserved
        * (set by the rule loop above); the rest is written here on the cold
        * SNI path only. */
-      tc_fill_sni_meta(meta, &flow_key, pkt_len, l4_off);
+      tc_fill_sni_meta(meta, &flow_key, pkt_len, l4_off, tc_fc_rule_id);
       /* Branch by L4 protocol so the same `sni` rule field triggers TLS-
        * ClientHello matching on TCP and QUIC-Initial detection on UDP. */
       if (flow_key.protocol == PROTO_UDP)
@@ -821,6 +831,48 @@ tc_sni_write_verdict(const struct flow_key *flow, __u32 action, __u64 now_ns,
 }
 
 /*
+ * Egress mirror of xdp_sni_exhausted_action — see it for the cases.  Reads
+ * ctx->data afresh: tc_sni_inspect may have pulled (and so moved) the data.
+ */
+static __always_inline __u32 tc_sni_exhausted_action(struct __sk_buff *ctx,
+                                                     struct tc_pkt_meta *meta,
+                                                     __u64 *rule_id) {
+  *rule_id = 0;
+  if (meta->sni_matched || !meta->sni_seen)
+    return ACTION_PASS;
+  if (meta->sni_l4_rule_id) {
+    *rule_id = meta->sni_l4_rule_id;
+    return ACTION_PASS;
+  }
+  struct pkt_macs macs = {};
+  void *data = (void *)(long)ctx->data;
+  const void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) <= data_end) {
+    __builtin_memcpy(macs.src, eth->h_source, sizeof(macs.src));
+    __builtin_memcpy(macs.dst, eth->h_dest, sizeof(macs.dst));
+  }
+  return tc_sni_fallback(&meta->flow, ctx->ifindex, &macs, rule_id);
+}
+
+/* Egress mirror of XDP_SNI_EXHAUSTED. */
+#define TC_SNI_EXHAUSTED(_ctx, _meta, _gs)                                     \
+  do {                                                                         \
+    __u64 _fb_rule_id = 0;                                                     \
+    __u32 _fb_action = tc_sni_exhausted_action((_ctx), (_meta), &_fb_rule_id); \
+    if ((_meta)->sni_seen)                                                     \
+      tc_sni_write_verdict(&(_meta)->flow, _fb_action, bpf_ktime_get_ns(),     \
+                           (_ctx)->ifindex);                                   \
+    if (_fb_action == ACTION_DROP) {                                           \
+      update_action_stats((_gs), ACTION_DROP);                                 \
+      TC_FLOW_CACHE_TAIL_CALL((_ctx), &(_meta)->flow, (_meta)->pkt_len,        \
+                              _fb_rule_id, ACTION_DROP, TC_ACT_SHOT);          \
+    }                                                                          \
+    TC_FLOW_CACHE_TAIL_CALL((_ctx), &(_meta)->flow, (_meta)->pkt_len,          \
+                            _fb_rule_id, ACTION_PASS, TC_ACT_OK);              \
+  } while (0)
+
+/*
  * tc_sni_inspect — tail call program registered in tc_dispatcher[0].
  *
  * Mirrors xdp_sni_inspect for egress traffic.  Processes sni_pending[sni_idx]
@@ -839,18 +891,8 @@ int tc_sni_inspect(struct __sk_buff *ctx) {
   __u32 gs_key = ctx->ifindex % MAX_INTERFACES;
   struct global_stats *gs = bpf_map_lookup_elem(&tc_global_stats, &gs_key);
 
-  if (meta->sni_idx >= meta->sni_count) {
-    /* All SNI rules exhausted without a match — pass through.  Seed the
-     * verdict cache so subsequent packets on this flow fast-path at L4 entry,
-     * but ONLY if at least one rule's parser observed a real ClientHello on
-     * this packet (sni_seen).  Otherwise this is a pre-handshake segment
-     * (TCP SYN, ACK, etc.) and caching PASS here would poison the cache
-     * before the real CH arrives. */
-    if (meta->sni_seen)
-      tc_sni_write_verdict(&meta->flow, ACTION_PASS, bpf_ktime_get_ns(),
-                           ctx->ifindex);
-    TC_FLOW_CACHE_TAIL_CALL(ctx, &meta->flow, meta->pkt_len, 0, ACTION_PASS, TC_ACT_OK);
-  }
+  if (meta->sni_idx >= meta->sni_count)
+    TC_SNI_EXHAUSTED(ctx, meta, gs);
 
   __u8 idx = meta->sni_idx;
   idx &= (MAX_L4_RULES - 1);
@@ -886,6 +928,7 @@ int tc_sni_inspect(struct __sk_buff *ctx) {
       meta->sni_seen = 1; /* parser walked a real ClientHello on this packet */
     if (sni_result != 1)
       goto next_rule; /* no SNI / different SNI — try next pending rule */
+    meta->sni_matched = 1;
 
     /* SNI matched: iterate all actions in priority order, mirroring
      * tc_process_rule_actions() for non-SNI rules. */
@@ -990,14 +1033,8 @@ next_rule:
   meta->sni_idx++;
   if (meta->sni_idx < meta->sni_count)
     bpf_tail_call(ctx, &tc_dispatcher, TC_DISPATCHER_SNI_SLOT);
-  /* Either all rules exhausted or tail call slot not loaded — pass through.
-   * Seed the verdict cache only if at least one rule's parser proved this
-   * packet carries a real ClientHello (see comment at the top of the function
-   * for why pre-CH segments must not poison the cache). */
-  if (meta->sni_seen)
-    tc_sni_write_verdict(&meta->flow, ACTION_PASS, bpf_ktime_get_ns(),
-                         ctx->ifindex);
-  TC_FLOW_CACHE_TAIL_CALL(ctx, &meta->flow, meta->pkt_len, 0, ACTION_PASS, TC_ACT_OK);
+  /* Either all rules exhausted or tail call slot not loaded. */
+  TC_SNI_EXHAUSTED(ctx, meta, gs);
 }
 
 /*

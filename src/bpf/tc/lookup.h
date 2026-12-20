@@ -4,13 +4,52 @@
 #pragma once
 
 /*
+ * Does `rule` match the packet on every criterion that can be decided here:
+ * L4 proto/ports, QUIC version and (via the MAC sidecar) L2 addresses?  SNI
+ * is the one criterion left to the inspection tail call, so an SNI rule that
+ * passes these counts as a candidate — unless skip_sni is set, which asks
+ * "what applies if every SNI rule fails" (see *_sni_fallback below).
+ *
+ * The lookup must use this full predicate, not match_l4 alone: it returns the
+ * first (most specific) dst entry with a matching rule, and the caller treats
+ * that entry as authoritative.  Stopping at an entry whose rules match only
+ * proto/ports would leave the caller with no applicable rule, so the packet
+ * would PASS (and be cached as PASS) instead of falling through to broader
+ * prefixes and the interface default action.
+ *
+ * A *global* function on purpose: the verifier checks it once, on its own,
+ * instead of at each of the hundreds of fully unrolled call sites in the
+ * nested ancestor walks below.  Inlining these branches there exceeds the
+ * verifier's 8192 pending-jump limit.  Global-function pointer arguments may
+ * be NULL as far as the verifier knows, hence the check; the MACs travel as
+ * one struct because a bare __u8 * argument only grants 1 byte of access.
+ * The MAC sidecar lookup is skipped for (the usual) rules without MAC
+ * criteria.
+ */
+__noinline int tc_lookup_rule_matches(const struct flow_key *key,
+                                      const struct l4_rule *rule,
+                                      const struct pkt_macs *macs,
+                                      __u32 skip_sni) {
+  if (!key || !rule || !macs)
+    return 0;
+  if (skip_sni && rule->sni_match_type != SNI_MATCH_NONE)
+    return 0;
+  if (!match_l4(key, rule) ||
+      !match_quic_version(key->flags, rule->quic_version))
+    return 0;
+  return !rule->mac_match_flags ||
+         check_mac_rule_tc(macs->src, macs->dst, rule->mac_match_flags, rule->rule_id);
+}
+
+/*
  * Two-level LPM policy lookup for egress (TC) — mirrors lookup_policy_v2.
- * Returns the first dst_lpm_value with any L4-matching rule; the caller scans
- * all rules[] to handle non-SNI rules immediately and queue SNI rules.  MAC
- * matching is handled by the caller via the tc_mac_rules sidecar map.
+ * Returns the first dst_lpm_value with a rule matching on L4, QUIC version and
+ * MAC (SNI rules are candidates), or NULL for the default action; the caller
+ * scans all rules[] to handle non-SNI rules immediately and queue SNI rules.
  */
 static __always_inline struct dst_lpm_value *
-tc_lookup_policy_v2(struct flow_key *key, __u32 ifindex) {
+tc_lookup_policy_v2(const struct flow_key *key, __u32 ifindex,
+                    const struct pkt_macs *macs, __u32 skip_sni) {
   if (key->af == AF_INET) {
     __u32 src_qplen = 32;
 
@@ -41,7 +80,7 @@ tc_lookup_policy_v2(struct flow_key *key, __u32 ifindex) {
 
           __u8 any_match = 0;
           for (int r = 0; r < MAX_L4_RULES; r++) {
-            if (!any_match && (__u8)r < cnt && match_l4(key, &dv->rules[r]))
+            if (!any_match && (__u8)r < cnt && tc_lookup_rule_matches(key, &dv->rules[r], macs, skip_sni))
               any_match = 1;
           }
           if (any_match)
@@ -90,7 +129,7 @@ tc_lookup_policy_v2(struct flow_key *key, __u32 ifindex) {
 
           __u8 any_match = 0;
           for (int r = 0; r < MAX_L4_RULES; r++) {
-            if (!any_match && (__u8)r < cnt && match_l4(key, &dv->rules[r]))
+            if (!any_match && (__u8)r < cnt && tc_lookup_rule_matches(key, &dv->rules[r], macs, skip_sni))
               any_match = 1;
           }
           if (any_match)
@@ -109,4 +148,67 @@ tc_lookup_policy_v2(struct flow_key *key, __u32 ifindex) {
   }
 
   return NULL;
+}
+
+/* Does the rule's action list contain a DROP?  Mirrors how the rule-action
+ * processors decide the verdict: DROP is terminal and PASS never overrides
+ * it, so any DROP within num_actions makes the rule drop. */
+static __always_inline int tc_rule_drops(const struct l4_rule *rule) {
+  __u8 n = rule->num_actions;
+  if (n > MAX_ACTIONS_PER_RULE)
+    n = MAX_ACTIONS_PER_RULE;
+  int drops = 0;
+#pragma unroll
+  for (__u8 i = 0; i < MAX_ACTIONS_PER_RULE; i++)
+    if (i < n && rule->actions[i].action == ACTION_DROP)
+      drops = 1;
+  return drops;
+}
+
+/*
+ * The PASS/DROP verdict for a flow once a ClientHello has been parsed and
+ * every SNI rule queued for it has failed to match.  Those rules don't apply,
+ * so the flow gets whatever the policy says with them excluded: the most
+ * specific entry with a matching non-SNI rule (DROP if any such rule there
+ * drops, else PASS), or the interface default action if there is none.
+ * *rule_id_out is the deciding rule (0 for the default action).
+ *
+ * Called from the SNI inspection tail call, once per flow (the result is
+ * cached).  Only PASS/DROP are derived: LOG / INSPECT / TAIL_CALL actions on
+ * the fallback rule do not fire for the flow.
+ *
+ * Global so the verifier checks its (inlined) LPM walk once, separately from
+ * the SNI program; see tc_lookup_rule_matches for the argument rules.
+ */
+__noinline __u32 tc_sni_fallback(const struct flow_key *key, __u32 ifindex,
+                                 const struct pkt_macs *macs,
+                                 __u64 *rule_id_out) {
+  if (!key || !macs || !rule_id_out)
+    return ACTION_PASS;
+  *rule_id_out = 0;
+
+  struct dst_lpm_value *dv = tc_lookup_policy_v2(key, ifindex, macs, 1);
+  if (!dv)
+    return default_action_lookup(&tc_default_action, ifindex) == ACTION_DROP
+               ? ACTION_DROP
+               : ACTION_PASS;
+
+  __u8 cnt = dv->count;
+  if (cnt > MAX_L4_RULES)
+    cnt = MAX_L4_RULES;
+  __u32 action = ACTION_PASS;
+  __u64 rule_id = 0;
+  for (int r = 0; r < MAX_L4_RULES; r++) {
+    if (action != ACTION_DROP && (__u8)r < cnt &&
+        tc_lookup_rule_matches(key, &dv->rules[r], macs, 1)) {
+      if (!rule_id)
+        rule_id = dv->rules[r].rule_id;
+      if (tc_rule_drops(&dv->rules[r])) {
+        action = ACTION_DROP;
+        rule_id = dv->rules[r].rule_id;
+      }
+    }
+  }
+  *rule_id_out = rule_id;
+  return action;
 }
