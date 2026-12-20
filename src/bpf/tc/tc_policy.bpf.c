@@ -129,6 +129,14 @@ struct {
 #endif /* SURICATA_IPS */
 
 /*
+ * Bytes pulled into the linear head before re-parsing a packet whose headers
+ * looked truncated.  Covers the longest chain parse_l3l4 reads: Ethernet +
+ * VLAN (18) + IPv4 with full options (60) + TCP header (20) = 98, and
+ * Ethernet + VLAN + IPv6 + Fragment header + TCP (86).
+ */
+#define TC_PARSE_PULL_LEN 128
+
+/*
  * Scratch space for per-packet metadata (used by tail call chain).
  * Mirrors struct pkt_meta in xdp_policy.bpf.c; kept separate because TC and
  * XDP use independent PERCPU_ARRAY maps.
@@ -669,11 +677,28 @@ int tc_policy_egress(struct __sk_buff *ctx) {
   }
 
   /* Parse packet to extract flow key.
-   * Returns >= 0 (L4 offset) on success, PARSE_NONFIRST_FRAG (-2) for a
-   * non-first IP fragment, or -1 on a genuine parse error / non-IP traffic. */
+   * Returns >= 0 (L4 offset) on success, PARSE_NONFIRST_FRAG for a non-first
+   * IP fragment, PARSE_MALFORMED for a truncated/invalid IPv4/IPv6 header, or
+   * PARSE_NOT_IP. */
   int l4_off = tc_parse_packet(ctx, &flow_key);
 
-  if (l4_off == PARSE_NONFIRST_FRAG) {
+  if (l4_off == PARSE_MALFORMED) {
+    /* Egress skbs can be non-linear: data_end covers only the linear head, so
+     * headers that are merely not linear look truncated.  Pull enough for the
+     * largest header chain parse_l3l4 reads (VLAN + IPv4 with options + TCP)
+     * and parse again.  Only reached on a parse failure, never on the hot
+     * path; the pull invalidates packet pointers, and none are held here. */
+    __u32 want = ctx->len < TC_PARSE_PULL_LEN ? ctx->len : TC_PARSE_PULL_LEN;
+    if (bpf_skb_pull_data(ctx, want) == 0)
+      l4_off = tc_parse_packet(ctx, &flow_key);
+  }
+
+  if (l4_off == PARSE_MALFORMED) {
+    /* Malformed IPv4/IPv6: drop before policy, whatever the default action
+     * (see PARSE_MALFORMED). */
+    gs->parse_errors++;
+    return TC_ACT_SHOT;
+  } else if (l4_off == PARSE_NONFIRST_FRAG) {
     /* Non-first IP fragment: src/dst IP and protocol are valid, no L4 header.
      * Count it and let the policy lookup proceed with IP/protocol-only
      * matching. */
@@ -681,7 +706,7 @@ int tc_policy_egress(struct __sk_buff *ctx) {
       gs->fragments++;
     l4_off = 0;
   } else if (l4_off < 0) {
-    /* Non-IP traffic or malformed packet on egress — pass through */
+    /* Non-IP traffic — outside IP policy, pass through */
     return TC_ACT_OK;
   }
 

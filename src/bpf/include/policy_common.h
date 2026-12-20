@@ -55,13 +55,25 @@
 #define QUIC_VERSION_V2 0x6b3343cfU  /* RFC 9369 QUIC v2 */
 
 /*
- * Return value from parse_packet / tc_parse_packet indicating a non-first
- * IP fragment.  The flow key contains valid src/dst addresses and protocol
- * but sport/dport are 0 (no L4 header present in non-first fragments).
- * Distinct from -1 (genuine parse error) so the caller can count fragments
- * separately and still apply IP/protocol-only policy matching.
+ * Negative return values from parse_packet / tc_parse_packet / parse_l3l4.
+ *
+ * PARSE_NOT_IP:        not IPv4/IPv6 (or the L2 header itself is truncated,
+ *                      so no IP header can follow).  Outside IP policy:
+ *                      callers pass it.
+ * PARSE_NONFIRST_FRAG: a non-first IP fragment.  The flow key holds valid
+ *                      src/dst addresses and protocol but sport/dport are 0
+ *                      (no L4 header in non-first fragments); callers count
+ *                      it and apply IP/protocol-only policy matching.
+ * PARSE_MALFORMED:     IPv4/IPv6 whose L3 or L4 header is truncated or
+ *                      invalid.  Callers drop it before policy: the stack
+ *                      would discard most such packets anyway, and a first
+ *                      fragment too short for its TCP/UDP header (RFC 1858
+ *                      "tiny fragment") would otherwise reach reassembly
+ *                      without its ports ever having been checked.
  */
+#define PARSE_NOT_IP (-1)
 #define PARSE_NONFIRST_FRAG (-2)
+#define PARSE_MALFORMED (-3)
 
 /* Flow verdict cache.
  * Generic "decide once per flow, fast-path the rest" primitive.  Used by the
@@ -1340,7 +1352,8 @@ static __always_inline int match_quic_version(__u16 pkt_flags,
  * key             : flow key to populate; caller must zero it beforehand.
  *
  * Returns the byte offset of the L4 header on success, PARSE_NONFIRST_FRAG
- * for non-first fragments, or -1 on error / unsupported EtherType.
+ * for non-first fragments, PARSE_MALFORMED for a truncated or invalid IPv4/IPv6
+ * L3/L4 header, or PARSE_NOT_IP for any other EtherType.
  *
  * __noinline keeps callers (parse_packet, tc_parse_packet) within the LLVM
  * BPF branch-offset limit.
@@ -1352,7 +1365,7 @@ static __noinline int parse_l3l4(void *data, const void *data_end, int l3_off,
   if (eth_proto == ETH_P_IP) {
     struct iphdr *iph = l3_hdr;
     if ((void *)(iph + 1) > data_end)
-      return -1;
+      return PARSE_MALFORMED;
 
     key->af = AF_INET;
     key->saddr4 = iph->saddr;
@@ -1361,15 +1374,23 @@ static __noinline int parse_l3l4(void *data, const void *data_end, int l3_off,
 
     __u32 iph_len = iph->ihl * 4;
     if (iph_len < sizeof(*iph))
-      return -1;
+      return PARSE_MALFORMED;
 
     /* Use tot_len (not data_end) for L4 size checks: Ethernet pads frames to
      * a 60-byte minimum, so data_end can be larger than the actual IP payload,
-     * making truncated L4 headers appear in-bounds when they are not. */
+     * making truncated L4 headers appear in-bounds when they are not.
+     *
+     * tot_len 0 is an IPv4 BIG TCP GSO packet on egress (its >64K length
+     * lives only in skb->len): fall back to the data_end checks below.  The
+     * stack discards a tot_len-0 packet on receive, so it can't smuggle a
+     * tiny fragment past the L4 size checks into reassembly. */
     __u32 ip_tot_len = bpf_ntohs(iph->tot_len);
-    if (ip_tot_len < iph_len)
-      return -1;
-    __u32 l4_len = ip_tot_len - iph_len;
+    __u32 l4_len = 0xffff;
+    if (ip_tot_len != 0) {
+      if (ip_tot_len < iph_len)
+        return PARSE_MALFORMED;
+      l4_len = ip_tot_len - iph_len;
+    }
 
     void *l4_hdr = (__u8 *)iph + iph_len;
     /* Pure scalar arithmetic — avoids pkt() pointer subtraction that the BPF
@@ -1389,18 +1410,18 @@ static __noinline int parse_l3l4(void *data, const void *data_end, int l3_off,
 
     if (key->protocol == IPPROTO_TCP) {
       if (l4_len < sizeof(struct tcphdr))
-        return -1;
+        return PARSE_MALFORMED;
       struct tcphdr *tcph = l4_hdr;
       if ((void *)(tcph + 1) > data_end)
-        return -1;
+        return PARSE_MALFORMED;
       key->sport = bpf_ntohs(tcph->source);
       key->dport = bpf_ntohs(tcph->dest);
     } else if (key->protocol == IPPROTO_UDP) {
       if (l4_len < sizeof(struct udphdr))
-        return -1;
+        return PARSE_MALFORMED;
       struct udphdr *udph = l4_hdr;
       if ((void *)(udph + 1) > data_end)
-        return -1;
+        return PARSE_MALFORMED;
       key->sport = bpf_ntohs(udph->source);
       key->dport = bpf_ntohs(udph->dest);
       /* QUIC detection: read first bytes of UDP payload.
@@ -1411,10 +1432,10 @@ static __noinline int parse_l3l4(void *data, const void *data_end, int l3_off,
       key->flags = f;
     } else if (key->protocol == IPPROTO_ICMP) {
       if (l4_len < sizeof(struct icmphdr))
-        return -1;
+        return PARSE_MALFORMED;
       struct icmphdr *icmph = l4_hdr;
       if ((void *)(icmph + 1) > data_end)
-        return -1;
+        return PARSE_MALFORMED;
       /* Use ICMP type/code as pseudo-ports for rule matching. */
       key->sport = (__u16)icmph->type;
       key->dport = (__u16)icmph->code;
@@ -1425,7 +1446,7 @@ static __noinline int parse_l3l4(void *data, const void *data_end, int l3_off,
   } else if (eth_proto == ETH_P_IPV6) {
     struct ipv6hdr *ip6h = l3_hdr;
     if ((void *)(ip6h + 1) > data_end)
-      return -1;
+      return PARSE_MALFORMED;
 
     key->af = AF_INET6;
     __builtin_memcpy(key->saddr6, &ip6h->saddr, 16);
@@ -1441,7 +1462,7 @@ static __noinline int parse_l3l4(void *data, const void *data_end, int l3_off,
     if (key->protocol == IPPROTO_FRAGMENT) {
       struct ipv6_frag_hdr *fraghdr = l4_hdr;
       if ((void *)(fraghdr + 1) > data_end)
-        return -1;
+        return PARSE_MALFORMED;
 
       key->protocol = fraghdr->nexthdr;
       __u16 frag_off_val = bpf_ntohs(fraghdr->frag_off);
@@ -1461,13 +1482,13 @@ static __noinline int parse_l3l4(void *data, const void *data_end, int l3_off,
     if (key->protocol == IPPROTO_TCP) {
       struct tcphdr *tcph = l4_hdr;
       if ((void *)(tcph + 1) > data_end)
-        return -1;
+        return PARSE_MALFORMED;
       key->sport = bpf_ntohs(tcph->source);
       key->dport = bpf_ntohs(tcph->dest);
     } else if (key->protocol == IPPROTO_UDP) {
       struct udphdr *udph = l4_hdr;
       if ((void *)(udph + 1) > data_end)
-        return -1;
+        return PARSE_MALFORMED;
       key->sport = bpf_ntohs(udph->source);
       key->dport = bpf_ntohs(udph->dest);
       __u16 f = key->flags;
@@ -1477,7 +1498,7 @@ static __noinline int parse_l3l4(void *data, const void *data_end, int l3_off,
     } else if (key->protocol == IPPROTO_ICMPV6) {
       struct icmp6hdr *icmp6h = l4_hdr;
       if ((void *)(icmp6h + 1) > data_end)
-        return -1;
+        return PARSE_MALFORMED;
       key->sport = (__u16)icmp6h->icmp6_type;
       key->dport = (__u16)icmp6h->icmp6_code;
     }
@@ -1485,7 +1506,7 @@ static __noinline int parse_l3l4(void *data, const void *data_end, int l3_off,
   }
 
   /* Non-IP traffic */
-  return -1;
+  return PARSE_NOT_IP;
 }
 
 /*

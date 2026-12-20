@@ -5,7 +5,8 @@
 
 /*
  * Parse packet and extract 5-tuple flow key.
- * Returns L4 header byte offset from start of packet on success, -1 on error.
+ * Returns L4 header byte offset from start of packet on success, or one of
+ * PARSE_NOT_IP / PARSE_NONFIRST_FRAG / PARSE_MALFORMED (see policy_common.h).
  */
 static __always_inline int parse_packet(const struct xdp_md *ctx,
                                         struct flow_key *key, int l3_off,

@@ -89,13 +89,14 @@ Packet arrives
     │
     ▼
 Parse L2 (Ethernet, VLAN)
-    │
+    │ Not IPv4/IPv6 → PASS (outside IP policy)
     ▼
 Parse L3 (IPv4 / IPv6) → update per-L3 stats
     │
     ▼
 Parse L4 (TCP / UDP / ICMP / QUIC detection)
-    │
+    │ Malformed IPv4/IPv6 → DROP, count parse_errors (see below)
+    │ Non-first fragment → no ports; matched on IPs/protocol only
     ▼
 Check flow_verdict_cache (per-flow fast-path: plain L4, SNI, Suricata IPS/IDS)
     │ Cache hit → apply cached verdict (PASS or DROP), bump rule_stats, return
@@ -125,6 +126,18 @@ FIB forwarding (tail call if enabled on the ingress interface)
     ▼
 Return XDP_PASS / XDP_DROP / XDP_REDIRECT  (or TC_ACT_OK / TC_ACT_SHOT)
 ```
+
+**Malformed IP is dropped before policy.** An IPv4/IPv6 packet whose L3 or L4
+header is truncated or invalid (IHL < 5, `tot_len` shorter than the header, a
+TCP/UDP/ICMP header cut short) is dropped on ingress and egress, whatever the
+interface default action, and counted in `parse_errors`. The stack would
+discard most of these anyway; the case that matters is a first fragment too
+short to hold its TCP/UDP header (RFC 1858 "tiny fragment"). Passing it would
+let the datagram reach reassembly without its ports ever being checked, since
+the remaining fragments carry no ports. On egress, where skbs can be
+non-linear, TC first pulls the headers into the linear area and re-parses, so
+only genuinely malformed packets are dropped. IPv4 `tot_len` 0 (BIG TCP GSO
+on egress) is not treated as malformed.
 
 ### Two-level LPM architecture
 

@@ -186,7 +186,7 @@ Labels: `interface` (e.g. `eth0`), `direction` (`ingress` | `egress`)
 | `policy_engine_fib_forwarded_packets_total` | counter | Packets forwarded via FIB lookup |
 | `policy_engine_fib_forwarded_bytes_total` | counter | Bytes forwarded via FIB lookup |
 | `policy_engine_fib_fallback_packets_total` | counter | Packets falling back from FIB to slow path |
-| `policy_engine_parse_errors_total` | counter | Packets that failed BPF header parsing |
+| `policy_engine_parse_errors_total` | counter | Malformed IPv4/IPv6 packets (truncated/invalid L3 or L4 header); these are dropped before policy |
 | `policy_engine_tail_calls_total` | counter | BPF tail calls executed |
 | `policy_engine_bum_packets_total` | counter | Broadcast/unknown-unicast/multicast packets |
 | `policy_engine_non_ip_unicast_total` | counter | Non-IP unicast packets |
