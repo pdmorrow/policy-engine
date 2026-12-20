@@ -105,6 +105,11 @@ impl NodeManagementService for NodeManagementServiceImpl {
         &self,
         request: Request<Streaming<AgentMessage>>,
     ) -> Result<Response<Self::AgentStreamStream>, Status> {
+        // Bind the stream to the node identity proven by the mTLS handshake.
+        // The AgentHello's node_id is client-supplied and is only accepted if
+        // it matches this (see drive_stream).
+        let authenticated_node_id = peer_node_id(request.extensions())?;
+
         let (tx, rx) = mpsc::channel::<Result<ControllerMessage, Status>>(64);
         let sessions = Arc::clone(&self.sessions);
         let store = Arc::clone(&self.store);
@@ -118,6 +123,7 @@ impl NodeManagementService for NodeManagementServiceImpl {
         let inbound = Box::pin(request.into_inner().map(|r| r.map_err(|e| e.into())));
         tokio::spawn(handle_agent_stream(
             inbound,
+            authenticated_node_id,
             tx,
             sessions,
             store,
@@ -146,27 +152,12 @@ async fn renew_client_cert_impl(
     registry: &Arc<NodeRegistry>,
     request: Request<RenewClientCertRequest>,
 ) -> Result<Response<RenewClientCertResponse>, Status> {
-    use tonic::transport::server::TlsConnectInfo;
-
-    // ── Step 1: pull peer cert from the TLS connection ────────────────────────
+    // ── Step 1: pull the authenticated node_id from the peer cert ───────────
     // The mgmt port runs with `RevokingClientCertVerifier`, so by the time a
     // request reaches here the handshake-layer trust chain check has already
     // passed and the cert is not revoked. We trust the CN here for routing
     // because that authentication already happened.
-    let tls_info = request
-        .extensions()
-        .get::<TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>()
-        .ok_or_else(|| Status::unauthenticated("RenewClientCert requires an mTLS connection"))?;
-    let peer_certs = tls_info
-        .peer_certs()
-        .ok_or_else(|| Status::unauthenticated("No peer certificate presented"))?;
-    let leaf = peer_certs
-        .first()
-        .ok_or_else(|| Status::unauthenticated("Empty peer cert chain"))?;
-
-    let peer_node_id = extract_cn(leaf.as_ref()).map_err(|e| {
-        Status::unauthenticated(format!("Could not extract CN from peer cert: {e}"))
-    })?;
+    let peer_node_id = peer_node_id(request.extensions())?;
 
     // ── Step 2: parse CSR (cheap) and check its CN matches the peer ───────────
     // The registry will re-parse the CSR to verify the signature when it
@@ -205,6 +196,26 @@ async fn renew_client_cert_impl(
         cert_serial: renewed.serial,
         not_after_unix: renewed.not_after_unix,
     }))
+}
+
+/// Return the node_id authenticated by the mTLS handshake: the CN of the
+/// peer's leaf certificate. Fails with `Unauthenticated` when the request did
+/// not arrive over mTLS or the cert carries no CN.
+#[allow(clippy::result_large_err)] // Status is tonic's error type; same as the RPC handlers.
+fn peer_node_id(extensions: &tonic::Extensions) -> Result<String, Status> {
+    use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
+
+    let tls_info = extensions
+        .get::<TlsConnectInfo<TcpConnectInfo>>()
+        .ok_or_else(|| Status::unauthenticated("mTLS connection required"))?;
+    let peer_certs = tls_info
+        .peer_certs()
+        .ok_or_else(|| Status::unauthenticated("No peer certificate presented"))?;
+    let leaf = peer_certs
+        .first()
+        .ok_or_else(|| Status::unauthenticated("Empty peer cert chain"))?;
+    extract_cn(leaf.as_ref())
+        .map_err(|e| Status::unauthenticated(format!("Could not extract CN from peer cert: {e}")))
 }
 
 fn extract_cn(cert_der: &[u8]) -> Result<String, String> {
@@ -272,6 +283,7 @@ fn enqueue(
 #[allow(clippy::too_many_arguments)]
 async fn handle_agent_stream(
     mut inbound: impl futures_util::Stream<Item = anyhow::Result<AgentMessage>> + Send + Unpin + 'static,
+    authenticated_node_id: String,
     tx: mpsc::Sender<Result<ControllerMessage, Status>>,
     sessions: Arc<NodeSessionManager>,
     store: Arc<dyn ControllerStore>,
@@ -297,6 +309,7 @@ async fn handle_agent_stream(
 
     match drive_stream(
         &mut inbound,
+        &authenticated_node_id,
         &out_tx,
         &sessions,
         &store,
@@ -332,6 +345,7 @@ async fn handle_agent_stream(
 #[allow(clippy::too_many_arguments)]
 async fn drive_stream(
     inbound: &mut (impl futures_util::Stream<Item = anyhow::Result<AgentMessage>> + Send + Unpin),
+    authenticated_node_id: &str,
     tx: &mpsc::Sender<Result<ControllerMessage, Status>>,
     sessions: &Arc<NodeSessionManager>,
     store: &Arc<dyn ControllerStore>,
@@ -359,6 +373,32 @@ async fn drive_stream(
         log::warn!("{}", reason);
         // Best-effort: we bail immediately after, and the writer task flushes
         // this on teardown.
+        let _ = tx.try_send(Ok(ControllerMessage {
+            payload: Some(CtrlPayload::Disconnect(Disconnect {
+                reason: reason.clone(),
+            })),
+        }));
+        anyhow::bail!("{}", reason);
+    }
+
+    // The hello's node_id is client-supplied; it must be the identity the
+    // mTLS handshake authenticated. Without this check any enrolled node could
+    // claim another node's id, hijack its session and receive its rules.
+    if hello.node_id != authenticated_node_id {
+        let reason = format!(
+            "AgentHello node_id '{}' does not match authenticated peer cert CN '{}'",
+            hello.node_id, authenticated_node_id
+        );
+        log::warn!("{}", reason);
+        let _ = store
+            .append_audit(NewAuditEntry {
+                operator: None,
+                action: "node_id_mismatch_reject".to_string(),
+                node_id: Some(authenticated_node_id.to_string()),
+                detail: Some(format!("claimed_node_id={}", hello.node_id)),
+                tenant_id: None,
+            })
+            .await;
         let _ = tx.try_send(Ok(ControllerMessage {
             payload: Some(CtrlPayload::Disconnect(Disconnect {
                 reason: reason.clone(),
@@ -1378,6 +1418,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         drive_stream(
             &mut msgs_stream(vec![hello_msg("node-1", PROTOCOL_VERSION)]),
+            "node-1",
             &tx,
             &sessions,
             &(Arc::clone(&store) as Arc<dyn ControllerStore>),
@@ -1402,6 +1443,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let result = drive_stream(
             &mut msgs_stream(vec![hello_msg("node-1", 99)]),
+            "node-1",
             &tx,
             &sessions,
             &(Arc::clone(&store) as Arc<dyn ControllerStore>),
@@ -1418,6 +1460,58 @@ mod tests {
         assert!(matches!(sent.payload, Some(CtrlPayload::Disconnect(_))));
     }
 
+    /// An enrolled node presenting its own valid cert must not be able to
+    /// claim another node's id in AgentHello: the stream is rejected, the
+    /// victim's existing session is left intact, and nothing is pushed.
+    #[tokio::test]
+    async fn test_hello_node_id_must_match_peer_cert() {
+        let store = make_store();
+        let sessions = Arc::new(NodeSessionManager::new());
+        insert_active_node(&store, "victim").await;
+        insert_active_node(&store, "attacker").await;
+
+        // The victim is already connected.
+        let (victim_tx, _victim_rx) = mpsc::channel(8);
+        sessions.register(
+            "victim".to_string(),
+            "default".to_string(),
+            victim_tx.clone(),
+        );
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let result = drive_stream(
+            &mut msgs_stream(vec![hello_msg("victim", PROTOCOL_VERSION)]),
+            "attacker",
+            &tx,
+            &sessions,
+            &(Arc::clone(&store) as Arc<dyn ControllerStore>),
+            &make_bus(),
+            &make_metrics(),
+            &make_pending(),
+            &make_lifecycle_bus(),
+            &make_flow_queries(),
+        )
+        .await;
+
+        assert!(result.is_err());
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("does not match"), "unexpected error: {err}");
+
+        // Only a Disconnect was sent — no config push for the victim's rules.
+        let sent = rx.recv().await.unwrap().unwrap();
+        assert!(matches!(sent.payload, Some(CtrlPayload::Disconnect(_))));
+        assert!(rx.try_recv().is_err());
+
+        // The victim's session was not replaced, and the attacker's stream
+        // was never registered under either id.
+        assert!(sessions.is_online("victim"));
+        assert!(!sessions.is_online("attacker"));
+        // The registered sender is still the victim's own channel: removing by
+        // that channel identity succeeds.
+        sessions.unregister_if_sender("victim", &victim_tx);
+        assert!(!sessions.is_online("victim"));
+    }
+
     #[tokio::test]
     async fn test_unknown_node_errors() {
         let store = make_store();
@@ -1426,6 +1520,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let result = drive_stream(
             &mut msgs_stream(vec![hello_msg("no-such-node", PROTOCOL_VERSION)]),
+            "no-such-node",
             &tx,
             &sessions,
             &(Arc::clone(&store) as Arc<dyn ControllerStore>),
@@ -1473,6 +1568,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         drive_stream(
             &mut msgs_stream(vec![hello_msg("node-1", PROTOCOL_VERSION)]),
+            "node-1",
             &tx,
             &sessions,
             &(Arc::clone(&store) as Arc<dyn ControllerStore>),
@@ -1509,6 +1605,7 @@ mod tests {
                     payload: Some(AgentPayload::Heartbeat(Heartbeat { timestamp_ns: 99 })),
                 },
             ]),
+            "node-1",
             &tx,
             &sessions,
             &(Arc::clone(&store) as Arc<dyn ControllerStore>),
@@ -1544,6 +1641,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         drive_stream(
             &mut msgs_stream(vec![hello_msg("node-1", PROTOCOL_VERSION), metrics_msg]),
+            "node-1",
             &tx,
             &sessions,
             &(Arc::clone(&store) as Arc<dyn ControllerStore>),
@@ -1581,6 +1679,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         drive_stream(
             &mut msgs_stream(vec![hello_msg("node-1", PROTOCOL_VERSION), events_msg]),
+            "node-1",
             &tx,
             &sessions,
             &(Arc::clone(&store) as Arc<dyn ControllerStore>),
@@ -1624,6 +1723,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         drive_stream(
             &mut msgs_stream(vec![hello]),
+            "node-1",
             &tx,
             &sessions,
             &(Arc::clone(&store) as Arc<dyn ControllerStore>),
@@ -1683,6 +1783,7 @@ mod tests {
         // call unregister_if_sender.
         let result = drive_stream(
             &mut msgs_stream_with_error(vec![hello_msg("node-1", PROTOCOL_VERSION)]),
+            "node-1",
             &tx,
             &sessions,
             &(Arc::clone(&store) as Arc<dyn ControllerStore>),
@@ -1714,6 +1815,7 @@ mod tests {
         // Simulate old stream ending with an error → returns Ok(node_id)
         let result = drive_stream(
             &mut msgs_stream_with_error(vec![hello_msg("node-1", PROTOCOL_VERSION)]),
+            "node-1",
             &tx_old,
             &sessions,
             &(Arc::clone(&store) as Arc<dyn ControllerStore>),
