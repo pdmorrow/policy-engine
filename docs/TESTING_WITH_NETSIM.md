@@ -160,6 +160,7 @@ poetry run pytest python/tests/policy_sanity/ -v \
 | `test_log_rate_limit.py` | LOG action with and without rate limiting; verifies event counts |
 | `test_malformed_packets.py` | Fragment handling, truncated headers, non-IP traffic |
 | `test_tiny_fragments.py` | Tiny TCP first fragments (RFC 1858) dropped on ingress (XDP) and egress (TC); legitimate fragments still reassemble |
+| `test_ipv6_ext_headers.py` | UDP port rules apply behind IPv6 Hop-by-Hop / Destination Options / Fragment headers on ingress and egress; an overlong chain is dropped as malformed |
 | `test_many_flows.py` | Stress test with many concurrent flows; verifies BPF map capacity |
 
 ```bash

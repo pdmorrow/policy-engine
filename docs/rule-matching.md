@@ -139,6 +139,17 @@ non-linear, TC first pulls the headers into the linear area and re-parses, so
 only genuinely malformed packets are dropped. IPv4 `tot_len` 0 (BIG TCP GSO
 on egress) is not treated as malformed.
 
+**IPv6 extension headers are walked to the upper-layer header.** Hop-by-Hop,
+Routing, Fragment, Destination Options and AH headers are skipped (the set the
+kernel itself skips), so the flow key carries the real protocol and ports
+whatever headers precede them. ESP and No Next Header end the chain and match
+as protocol 50 / 59 with no ports. A chain that the walk cannot finish is
+malformed and dropped: one longer than 8 headers or 2048 bytes (IPv6 header
+included), one truncated, or one running past `payload_len`, which includes a
+first fragment that doesn't carry the whole chain (RFC 8200 §4.5). As with
+IPv4 `tot_len`, `payload_len` bounds the L4 size checks; `payload_len` 0
+(jumbogram, IPv6 BIG TCP) falls back to the packet bounds.
+
 ### Two-level LPM architecture
 
 IP matching uses a two-level Longest Prefix Match trie to support independent
