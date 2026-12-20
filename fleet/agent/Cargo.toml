@@ -61,6 +61,9 @@ tss-esapi = "7.7"
 [dev-dependencies]
 mockall = "0.12"
 tempfile = "3"
+# CSR parsing (`CertificateSigningRequestParams::from_pem`) so test mocks can
+# sign the agent's real enrollment CSR like the controller does.
+rcgen = { version = "0.13", features = ["x509-parser"] }
 
 [[bin]]
 name = "policy-node-agent"

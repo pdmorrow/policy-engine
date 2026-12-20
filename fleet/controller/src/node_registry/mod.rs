@@ -117,6 +117,15 @@ impl NodeRegistry {
             .verify(&csr_hash, &sig)
             .context("Enrollment signature verification failed — request rejected")?;
 
+        // The CSR is what approval will sign, so reject anything unusable now
+        // rather than at approval time. `from_pem` also verifies the CSR's
+        // self-signature, i.e. that the agent holds the CSR's private key.
+        // The identity-key signature above binds this CSR to `node_id`.
+        let csr_pem =
+            String::from_utf8(csr_pem).context("Enrollment CSR is not valid UTF-8 PEM")?;
+        rcgen::CertificateSigningRequestParams::from_pem(&csr_pem)
+            .context("Enrollment CSR is malformed or its signature is invalid")?;
+
         // Reject if already active (re-enrollment of active node not allowed)
         if let Some(existing) = self.store.get_node(&node_id).await? {
             if existing.status == NodeStatus::Active {
@@ -154,6 +163,7 @@ impl NodeRegistry {
         };
 
         self.store.upsert_node(&record).await?;
+        self.store.store_enrollment_csr(&node_id, &csr_pem).await?;
         self.store
             .append_audit(NewAuditEntry {
                 operator: None,
@@ -216,18 +226,30 @@ impl NodeRegistry {
             );
         }
 
-        // Issue a fresh key+cert for the node's mTLS credential.
-        // Phase 3 will optionally support using the agent's own CSR so the
-        // mTLS key can be TPM-backed, but for Phase 2 the controller generates it.
+        // Sign the CSR the agent submitted with its enrollment request. The
+        // agent keeps the matching private key; the controller never sees it,
+        // and CheckEnrollmentStatus only ever returns the (public) cert.
+        let csr_pem = self
+            .store
+            .get_enrollment_csr(node_id)
+            .await?
+            .ok_or_else(|| {
+                anyhow!(
+                    "No enrollment CSR on record for node {} (submitted by an older \
+                 controller?) — the node must re-enroll",
+                    node_id
+                )
+            })?;
         let issued = self
             .ca
-            .issue_node_cert(node_id, self.node_cert_ttl_secs)
-            .context("Failed to issue client certificate")?;
+            .issue_node_cert_from_csr(node_id, &csr_pem, self.node_cert_ttl_secs)
+            .context("Failed to issue client certificate from enrollment CSR")?;
 
         let expiry = Utc::now() + chrono::Duration::seconds(self.node_cert_ttl_secs as i64);
 
         // Persist the cert serial so a later decommission can revoke it and the
         // management connect path can reject reconnects from a revoked cert.
+        // This also stores the cert PEM (only) for CheckEnrollmentStatus.
         self.store
             .update_node_cert(
                 node_id,
@@ -236,12 +258,7 @@ impl NodeRegistry {
                 issued.cert_pem.clone(),
             )
             .await?;
-
-        // Also store the private key PEM so the agent can fetch key+cert together.
-        // The key is stored alongside the cert; access is guarded by mTLS on retrieval.
-        self.store
-            .store_node_cert_pem(node_id, &format!("{}{}", issued.key_pem, issued.cert_pem))
-            .await?;
+        self.store.delete_enrollment_csr(node_id).await?;
 
         self.store
             .update_node_status(node_id, NodeStatus::Active)
@@ -618,7 +635,7 @@ impl NodeRegistry {
 
     /// Submit an enrollment request and, if a valid bootstrap token is
     /// presented, immediately auto-approve and return the issued mTLS cert
-    /// blob (combined key+cert PEM, same shape as `CheckEnrollmentStatus`).
+    /// PEM (signed from the agent's CSR, same shape as `CheckEnrollmentStatus`).
     ///
     /// Returns `(enrollment_id, auto_approved_cert_blob)`. The cert blob is
     /// `Some` only when the token redeemed successfully. Otherwise the node
@@ -680,7 +697,7 @@ impl NodeRegistry {
                     .store
                     .get_node_cert_pem(&approved.id)
                     .await?
-                    .ok_or_else(|| anyhow!("Auto-approve issued no cert blob"))?;
+                    .ok_or_else(|| anyhow!("Auto-approve issued no cert"))?;
                 self.store
                     .append_audit(NewAuditEntry {
                         operator: Some("ztp-bootstrap".to_string()),
@@ -740,13 +757,15 @@ mod tests {
         mock_ca
             .expect_ca_cert_pem()
             .returning(|| "CA-CERT-PEM".to_string());
-        mock_ca.expect_issue_node_cert().returning(|_, _| {
-            Ok(IssuedCert {
-                cert_pem: "NODE-CERT-PEM".to_string(),
-                key_pem: "NODE-KEY-PEM".to_string(),
-                serial: vec![1, 2, 3, 4],
-            })
-        });
+        mock_ca
+            .expect_issue_node_cert_from_csr()
+            .returning(|_, _, _| {
+                Ok(IssuedCert {
+                    cert_pem: "NODE-CERT-PEM".to_string(),
+                    key_pem: String::new(),
+                    serial: vec![1, 2, 3, 4],
+                })
+            });
         NodeRegistry::new(store, Arc::new(mock_ca))
     }
 
@@ -819,12 +838,223 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status2, "active");
-        // get_node_cert_pem stores "key_pem + cert_pem" concatenated
-        let combined = cert2.unwrap();
-        assert!(combined.contains("NODE-KEY-PEM"), "should contain key PEM");
+        // Only the issued cert is returned — the controller never holds the
+        // node's private key.
+        assert_eq!(cert2.unwrap(), "NODE-CERT-PEM");
+    }
+
+    /// Build a signed enrollment request the way the agent does: an identity
+    /// key, a separate mTLS key in the CSR, and the identity key's signature
+    /// over SHA-256(csr_pem). Returns (public_key_der, csr_pem, signature,
+    /// csr_key).
+    fn agent_enrollment_request() -> (Vec<u8>, String, Vec<u8>, rcgen::KeyPair) {
+        use p256::{
+            ecdsa::{signature::Signer, Signature, SigningKey},
+            pkcs8::EncodePublicKey,
+        };
+        use rand_core::OsRng;
+        use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
+        use sha2::{Digest, Sha256};
+
+        let identity = SigningKey::random(&mut OsRng);
+        let pub_key_der = identity
+            .verifying_key()
+            .to_public_key_der()
+            .unwrap()
+            .into_vec();
+        let csr_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, "agent");
+        let csr_pem = params.serialize_request(&csr_key).unwrap().pem().unwrap();
+        let sig: Signature = identity.sign(&Sha256::digest(csr_pem.as_bytes()));
+        (pub_key_der, csr_pem, sig.to_bytes().to_vec(), csr_key)
+    }
+
+    /// Approval signs exactly the CSR the agent submitted, and the pending CSR
+    /// is discarded once used.
+    #[tokio::test]
+    async fn test_approve_signs_submitted_csr() {
+        let (pub_key_der, csr_pem, sig, _key) = agent_enrollment_request();
+        let node_id = derive_node_id(&pub_key_der);
+
+        let store = Arc::new(InMemoryControllerStore::new());
+        let mut mock_ca = MockCertificateAuthority::new();
+        let expected_csr = csr_pem.clone();
+        let expected_node = node_id.clone();
+        mock_ca
+            .expect_issue_node_cert_from_csr()
+            .withf(move |nid, csr, _| nid == expected_node && csr == expected_csr)
+            .times(1)
+            .returning(|_, _, _| {
+                Ok(IssuedCert {
+                    cert_pem: "NODE-CERT-PEM".to_string(),
+                    key_pem: String::new(),
+                    serial: vec![1],
+                })
+            });
+        let registry = NodeRegistry::new(
+            Arc::clone(&store) as Arc<dyn ControllerStore>,
+            Arc::new(mock_ca),
+        );
+
+        registry
+            .submit_enrollment(
+                pub_key_der,
+                None,
+                csr_pem.into_bytes(),
+                sig,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(store.get_enrollment_csr(&node_id).await.unwrap().is_some());
+
+        registry
+            .approve_enrollment(&node_id, None, None)
+            .await
+            .unwrap();
+        assert!(store.get_enrollment_csr(&node_id).await.unwrap().is_none());
+    }
+
+    /// A malformed CSR is rejected at submit time, not at approval.
+    #[tokio::test]
+    async fn test_submit_rejects_malformed_csr() {
+        use p256::{
+            ecdsa::{signature::Signer, Signature, SigningKey},
+            pkcs8::EncodePublicKey,
+        };
+        use rand_core::OsRng;
+        use sha2::{Digest, Sha256};
+
+        let registry = make_registry();
+        let identity = SigningKey::random(&mut OsRng);
+        let pub_key_der = identity
+            .verifying_key()
+            .to_public_key_der()
+            .unwrap()
+            .into_vec();
+        let csr = b"not a csr".to_vec();
+        let sig: Signature = identity.sign(&Sha256::digest(&csr));
+
+        let err = registry
+            .submit_enrollment(
+                pub_key_der,
+                None,
+                csr,
+                sig.to_bytes().to_vec(),
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
         assert!(
-            combined.contains("NODE-CERT-PEM"),
-            "should contain cert PEM"
+            format!("{err:#}").contains("CSR"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    /// A pending node with no stored CSR (submitted to an older controller)
+    /// cannot be approved: it must re-enroll rather than get a cert for a
+    /// key the controller would have had to generate.
+    #[tokio::test]
+    async fn test_approve_without_csr_requires_reenroll() {
+        let (pub_key_der, csr_pem, sig, _key) = agent_enrollment_request();
+        let node_id = derive_node_id(&pub_key_der);
+        let store = Arc::new(InMemoryControllerStore::new());
+        let mut mock_ca = MockCertificateAuthority::new();
+        mock_ca.expect_issue_node_cert_from_csr().never();
+        let registry = NodeRegistry::new(
+            Arc::clone(&store) as Arc<dyn ControllerStore>,
+            Arc::new(mock_ca),
+        );
+        registry
+            .submit_enrollment(
+                pub_key_der,
+                None,
+                csr_pem.into_bytes(),
+                sig,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        store.delete_enrollment_csr(&node_id).await.unwrap();
+
+        let err = registry
+            .approve_enrollment(&node_id, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("re-enroll"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    /// End to end with the real CA: the cert served by CheckEnrollmentStatus
+    /// contains no private key, carries CN = node_id, and certifies the
+    /// agent's own CSR key.
+    #[tokio::test]
+    async fn test_enrollment_status_serves_cert_for_agent_key_only() {
+        use crate::security::FileCertificateAuthority;
+        use x509_parser::prelude::FromDer;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let ca = FileCertificateAuthority::load_or_create(
+            &dir.path().join("ca.key"),
+            &dir.path().join("ca.crt"),
+            "Test CA",
+        )
+        .unwrap();
+        let store = Arc::new(InMemoryControllerStore::new());
+        let registry =
+            NodeRegistry::new(Arc::clone(&store) as Arc<dyn ControllerStore>, Arc::new(ca));
+
+        let (pub_key_der, csr_pem, sig, csr_key) = agent_enrollment_request();
+        let node_id = derive_node_id(&pub_key_der);
+        let enrollment_id = registry
+            .submit_enrollment(
+                pub_key_der,
+                None,
+                csr_pem.into_bytes(),
+                sig,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        registry
+            .approve_enrollment(&node_id, None, None)
+            .await
+            .unwrap();
+
+        let (status, served) = registry
+            .check_enrollment_status(&enrollment_id)
+            .await
+            .unwrap();
+        assert_eq!(status, "active");
+        let served = served.unwrap();
+        assert!(!served.contains("PRIVATE KEY"), "served blob leaks a key");
+
+        let mut reader = served.as_bytes();
+        let der = rustls_pemfile::certs(&mut reader).next().unwrap().unwrap();
+        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(&der).unwrap();
+        let cn = cert
+            .subject()
+            .iter_common_name()
+            .next()
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert_eq!(cn, node_id);
+        assert_eq!(
+            cert.public_key().subject_public_key.data.as_ref(),
+            csr_key.public_key_raw(),
+            "cert must certify the agent's CSR key"
         );
     }
 
@@ -851,13 +1081,13 @@ mod tests {
             .returning(|| "CA-CERT-PEM".to_string());
         // Strict expectation: the second arg must equal the configured TTL.
         mock_ca
-            .expect_issue_node_cert()
-            .withf(|_, ttl_secs| *ttl_secs == TEST_TTL_SECS)
+            .expect_issue_node_cert_from_csr()
+            .withf(|_, _, ttl_secs| *ttl_secs == TEST_TTL_SECS)
             .times(1)
-            .returning(|_, _| {
+            .returning(|_, _, _| {
                 Ok(IssuedCert {
                     cert_pem: "NODE-CERT-PEM".to_string(),
-                    key_pem: "NODE-KEY-PEM".to_string(),
+                    key_pem: String::new(),
                     serial: vec![1, 2, 3, 4],
                 })
             });
@@ -1074,13 +1304,15 @@ mod tests {
         mock_ca
             .expect_ca_fingerprint_sha256()
             .returning(|| Ok([7u8; 32]));
-        mock_ca.expect_issue_node_cert().returning(|_, _| {
-            Ok(IssuedCert {
-                cert_pem: "NODE-CERT-PEM".to_string(),
-                key_pem: "NODE-KEY-PEM".to_string(),
-                serial: vec![5, 6, 7, 8],
-            })
-        });
+        mock_ca
+            .expect_issue_node_cert_from_csr()
+            .returning(|_, _, _| {
+                Ok(IssuedCert {
+                    cert_pem: "NODE-CERT-PEM".to_string(),
+                    key_pem: String::new(),
+                    serial: vec![5, 6, 7, 8],
+                })
+            });
         let registry = NodeRegistry::new(store, Arc::new(mock_ca));
 
         // Mint a token.
@@ -1131,8 +1363,7 @@ mod tests {
             .unwrap();
 
         let blob = cert_blob.expect("token should auto-approve");
-        assert!(blob.contains("NODE-KEY-PEM"));
-        assert!(blob.contains("NODE-CERT-PEM"));
+        assert_eq!(blob, "NODE-CERT-PEM");
 
         // Token use should be decremented.
         let tokens = registry.list_enrollment_tokens(None).await.unwrap();
@@ -1402,13 +1633,15 @@ mod tests {
         let store = Arc::new(InMemoryControllerStore::new());
         let mut mock_ca = MockCertificateAuthority::new();
         mock_ca.expect_ca_cert_pem().returning(|| "CA".to_string());
-        mock_ca.expect_issue_node_cert().returning(|_, _| {
-            Ok(IssuedCert {
-                cert_pem: "cert".to_string(),
-                key_pem: "key".to_string(),
-                serial: vec![9, 10],
-            })
-        });
+        mock_ca
+            .expect_issue_node_cert_from_csr()
+            .returning(|_, _, _| {
+                Ok(IssuedCert {
+                    cert_pem: "cert".to_string(),
+                    key_pem: String::new(),
+                    serial: vec![9, 10],
+                })
+            });
         let registry = NodeRegistry::new(
             Arc::clone(&store) as Arc<dyn ControllerStore>,
             Arc::new(mock_ca),
@@ -1540,13 +1773,15 @@ mod tests {
         mock_ca
             .expect_ca_fingerprint_sha256()
             .returning(|| Ok([9u8; 32]));
-        mock_ca.expect_issue_node_cert().returning(|_, _| {
-            Ok(IssuedCert {
-                cert_pem: "PEM".to_string(),
-                key_pem: "KEY".to_string(),
-                serial: vec![1, 2, 3, 4],
-            })
-        });
+        mock_ca
+            .expect_issue_node_cert_from_csr()
+            .returning(|_, _, _| {
+                Ok(IssuedCert {
+                    cert_pem: "PEM".to_string(),
+                    key_pem: String::new(),
+                    serial: vec![1, 2, 3, 4],
+                })
+            });
         let registry = NodeRegistry::new(store, Arc::new(mock_ca));
 
         let issued = registry
