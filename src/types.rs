@@ -1096,6 +1096,31 @@ pub struct RuleAction {
     pub param: u64,
 }
 
+/// Mirror of `struct sni_pending_entry` in policy_common.h: an SNI rule the
+/// data plane queued for a flow, with its action list.  Carried (in priority
+/// order) by `quic_inspect_event.cands[]`.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub struct SniPendingEntry {
+    pub rule_id: u64,
+    /// Valid entries in `actions[]`
+    pub num_actions: u8,
+    pub _pad: [u8; 7],
+    pub actions: [RuleAction; MAX_ACTIONS_PER_RULE as usize],
+}
+
+const _: () = assert!(std::mem::size_of::<SniPendingEntry>() == 80);
+
+impl std::fmt::Debug for SniPendingEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (rule_id, num_actions) = (self.rule_id, self.num_actions);
+        f.debug_struct("SniPendingEntry")
+            .field("rule_id", &rule_id)
+            .field("num_actions", &num_actions)
+            .finish_non_exhaustive()
+    }
+}
+
 /// L4 Protocol
 #[repr(C, packed)]
 #[derive(Clone, Copy, Default, Debug)]

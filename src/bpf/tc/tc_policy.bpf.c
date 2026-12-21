@@ -867,15 +867,13 @@ tc_sni_write_verdict(const struct flow_key *flow, __u32 action, __u64 now_ns,
 }
 
 /*
- * Egress mirror of xdp_sni_exhausted_action — see it for the cases.  Reads
+ * Egress mirror of xdp_sni_no_match_action — see it for the cases.  Reads
  * ctx->data afresh: tc_sni_inspect may have pulled (and so moved) the data.
  */
-static __always_inline __u32 tc_sni_exhausted_action(struct __sk_buff *ctx,
-                                                     struct tc_pkt_meta *meta,
-                                                     __u64 *rule_id) {
+static __always_inline __u32 tc_sni_no_match_action(struct __sk_buff *ctx,
+                                                    struct tc_pkt_meta *meta,
+                                                    __u64 *rule_id) {
   *rule_id = 0;
-  if (meta->sni_matched || !meta->sni_seen)
-    return ACTION_PASS;
   if (meta->sni_l4_rule_id) {
     *rule_id = meta->sni_l4_rule_id;
     return ACTION_PASS;
@@ -883,12 +881,26 @@ static __always_inline __u32 tc_sni_exhausted_action(struct __sk_buff *ctx,
   struct pkt_macs macs = {};
   void *data = (void *)(long)ctx->data;
   const void *data_end = (void *)(long)ctx->data_end;
+  /* Hide data's provenance: inlined into the QUIC program, clang would drop
+   * the check below as implied by the caller's variable-offset QUIC header
+   * check, which the verifier cannot relate to a constant offset. */
+  __asm__ volatile("" : "+r"(data));
   struct ethhdr *eth = data;
   if ((void *)(eth + 1) <= data_end) {
     __builtin_memcpy(macs.src, eth->h_source, sizeof(macs.src));
     __builtin_memcpy(macs.dst, eth->h_dest, sizeof(macs.dst));
   }
   return tc_sni_fallback(&meta->flow, ctx->ifindex, &macs, rule_id);
+}
+
+/* Egress mirror of xdp_sni_exhausted_action — see it for the cases. */
+static __always_inline __u32 tc_sni_exhausted_action(struct __sk_buff *ctx,
+                                                     struct tc_pkt_meta *meta,
+                                                     __u64 *rule_id) {
+  *rule_id = 0;
+  if (meta->sni_matched || !meta->sni_seen)
+    return ACTION_PASS;
+  return tc_sni_no_match_action(ctx, meta, rule_id);
 }
 
 /* Egress mirror of XDP_SNI_EXHAUSTED. */
@@ -1135,6 +1147,14 @@ int tc_quic_initial_inspect(struct __sk_buff *ctx) {
   if ((void *)(q + 6 + dcid_len) > data_end)
     goto pass_through;
 
+  /* What the flow gets if its SNI matches none of the queued rules: userspace
+   * applies it once it has decrypted the ClientHello.  Computed here, before
+   * the ringbuf reservation, so the global-function LPM walk inside never runs
+   * with a ringbuf reference held.  Costs one fallback lookup per QUIC Initial
+   * (a handshake's first few packets), not per flow packet. */
+  __u64 fb_rule_id = 0;
+  __u32 fb_action = tc_sni_no_match_action(ctx, meta, &fb_rule_id);
+
   struct quic_inspect_event *evt =
       bpf_ringbuf_reserve(&tc_quic_inspect_events, sizeof(*evt), 0);
   if (evt) {
@@ -1145,6 +1165,13 @@ int tc_quic_initial_inspect(struct __sk_buff *ctx) {
     evt->pkt_len = meta->pkt_len;
     evt->payload_off = (__u16)q_off;
     evt->dcid_len = dcid_len;
+    evt->cand_count = meta->sni_count;
+    __builtin_memset(evt->_pad, 0, sizeof(evt->_pad));
+    evt->fallback_action = fb_action;
+    evt->fallback_rule_id = fb_rule_id;
+    /* The SNI rules userspace may match, in priority order (see struct
+     * quic_inspect_event).  Unused tail entries are stale but ignored. */
+    __builtin_memcpy(evt->cands, meta->sni_pending, sizeof(evt->cands));
 
     /* DCID lives at payload[6..6+dcid_len] in the captured payload below;
      * userspace extracts it from there.  See xdp_quic_initial_inspect. */
