@@ -78,9 +78,9 @@ struct {
 /*
  * Ring buffer for QUIC Initial inspection events (XDP ingress).
  *
- * Each event is ~1.3 KB (payload[1280] + DCID + metadata).  Sized at 1 MB so
- * roughly ~750 events can buffer before the producer drops; userspace consumer
- * drains continuously.
+ * Each event is ~2 KB (payload[1280] + the flow's SNI rule candidates[640] +
+ * DCID + metadata).  Sized at 1 MB so roughly ~500 events can buffer before
+ * the producer drops; userspace consumer drains continuously.
  *
  * Written exclusively by xdp_quic_initial_inspect (tail call slot
  * XDP_DISPATCHER_QUIC_SLOT) after the cheap long-header / version / Initial-
@@ -539,25 +539,24 @@ xdp_policy_write_verdict(const struct flow_key *flow, __u32 action,
 }
 
 /*
- * Verdict for a packet whose queued SNI rules have all been tried without one
- * dropping it.  *rule_id is the deciding rule (0 if none).
+ * Verdict for a flow whose SNI is known and matched none of its queued SNI
+ * rules (or that has no SNI at all).  *rule_id is the deciding rule (0 if
+ * none).
  *
- *   - a queued SNI rule matched (its actions ran, none dropped) → PASS
- *   - no ClientHello parsed on this packet (SYN, ACK, …)       → PASS, and the
- *     caller must not cache it: the SNI isn't known yet
- *   - a non-SNI rule in the same dst entry matched              → PASS (it was
- *     already applied by xdp_policy_main and didn't drop)
+ *   - a non-SNI rule in the same dst entry matched → PASS (it was already
+ *     applied by xdp_policy_main and didn't drop)
  *   - otherwise the SNI rules simply don't apply to this flow, so it gets what
  *     the rest of the policy says: xdp_sni_fallback (broader prefixes, then the
  *     interface default action).  Returning PASS here instead would let any
  *     SNI through an allow-list such as "allow sni=x" + default DROP.
+ *
+ * Used by xdp_sni_inspect (TCP) and by xdp_quic_initial_inspect, which hands
+ * it to userspace to apply once the QUIC ClientHello is decrypted.
  */
-static __always_inline __u32 xdp_sni_exhausted_action(struct xdp_md *ctx,
-                                                      struct pkt_meta *meta,
-                                                      __u64 *rule_id) {
+static __always_inline __u32 xdp_sni_no_match_action(struct xdp_md *ctx,
+                                                     struct pkt_meta *meta,
+                                                     __u64 *rule_id) {
   *rule_id = 0;
-  if (meta->sni_matched || !meta->sni_seen)
-    return ACTION_PASS;
   if (meta->sni_l4_rule_id) {
     *rule_id = meta->sni_l4_rule_id;
     return ACTION_PASS;
@@ -565,12 +564,35 @@ static __always_inline __u32 xdp_sni_exhausted_action(struct xdp_md *ctx,
   struct pkt_macs macs = {};
   void *data = (void *)(long)ctx->data;
   const void *data_end = (void *)(long)ctx->data_end;
+  /* Hide data's provenance: inlined into the QUIC program, clang would drop
+   * the check below as implied by the caller's variable-offset QUIC header
+   * check, which the verifier cannot relate to a constant offset. */
+  __asm__ volatile("" : "+r"(data));
   struct ethhdr *eth = data;
   if ((void *)(eth + 1) <= data_end) {
     __builtin_memcpy(macs.src, eth->h_source, sizeof(macs.src));
     __builtin_memcpy(macs.dst, eth->h_dest, sizeof(macs.dst));
   }
   return xdp_sni_fallback(&meta->flow, ctx->ingress_ifindex, &macs, rule_id);
+}
+
+/*
+ * Verdict for a packet whose queued SNI rules have all been tried without one
+ * dropping it.  *rule_id is the deciding rule (0 if none).
+ *
+ *   - a queued SNI rule matched (its actions ran, none dropped) → PASS
+ *   - no ClientHello parsed on this packet (SYN, ACK, …)       → PASS, and the
+ *     caller must not cache it: the SNI isn't known yet
+ *   - otherwise                                                  → see
+ *     xdp_sni_no_match_action
+ */
+static __always_inline __u32 xdp_sni_exhausted_action(struct xdp_md *ctx,
+                                                      struct pkt_meta *meta,
+                                                      __u64 *rule_id) {
+  *rule_id = 0;
+  if (meta->sni_matched || !meta->sni_seen)
+    return ACTION_PASS;
+  return xdp_sni_no_match_action(ctx, meta, rule_id);
 }
 
 /*
@@ -766,10 +788,11 @@ next_rule:
  *   - emits a quic_inspect_event to the quic_inspect_events ringbuf carrying
  *     the 5-tuple, version, DCID, and up to QUIC_INSPECT_PAYLOAD_MAX bytes of
  *     raw UDP payload so userspace can derive Initial keys and parse the
- *     ClientHello off the fast path;
- *   - seeds a short PASS verdict in flow_verdict_cache so subsequent packets
- *     for this flow short-circuit at xdp_policy_main entry while userspace
- *     finishes inspection.
+ *     ClientHello off the fast path, plus the flow's queued SNI rules and its
+ *     no-match verdict, so userspace decides it the way xdp_sni_inspect
+ *     decides a TCP flow;
+ *   - passes the packet without seeding flow_verdict_cache (see the note at
+ *     the end); userspace writes the flow's verdict once inspection is done.
  *
  * This program does NOT decrypt.  Misclassification (e.g. non-Initial that
  * passes the pre-checks) is harmless — userspace will fail to decrypt and
@@ -831,8 +854,16 @@ int xdp_quic_initial_inspect(struct xdp_md *ctx) {
   if ((void *)(q + 6 + dcid_len) > data_end)
     goto pass_through;
 
-  /* Reserve a ringbuf event.  If ringbuf is full we still seed the verdict
-   * and pass — losing one Initial is fine since QUIC will retransmit. */
+  /* What the flow gets if its SNI matches none of the queued rules: userspace
+   * applies it once it has decrypted the ClientHello.  Computed here, before
+   * the ringbuf reservation, so the global-function LPM walk inside never runs
+   * with a ringbuf reference held.  Costs one fallback lookup per QUIC Initial
+   * (a handshake's first few packets), not per flow packet. */
+  __u64 fb_rule_id = 0;
+  __u32 fb_action = xdp_sni_no_match_action(ctx, meta, &fb_rule_id);
+
+  /* Reserve a ringbuf event.  If ringbuf is full we just pass — losing one
+   * Initial is fine since QUIC will retransmit. */
   struct quic_inspect_event *evt =
       bpf_ringbuf_reserve(&quic_inspect_events, sizeof(*evt), 0);
   if (evt) {
@@ -843,6 +874,13 @@ int xdp_quic_initial_inspect(struct xdp_md *ctx) {
     evt->pkt_len = meta->pkt_len;
     evt->payload_off = (__u16)q_off;
     evt->dcid_len = dcid_len;
+    evt->cand_count = meta->sni_count;
+    __builtin_memset(evt->_pad, 0, sizeof(evt->_pad));
+    evt->fallback_action = fb_action;
+    evt->fallback_rule_id = fb_rule_id;
+    /* The SNI rules userspace may match, in priority order (see struct
+     * quic_inspect_event).  Unused tail entries are stale but ignored. */
+    __builtin_memcpy(evt->cands, meta->sni_pending, sizeof(evt->cands));
 
     /* DCID lives at payload[6..6+dcid_len] in the captured payload below.
      * Copying it here would require per-iteration packet bounds checks the

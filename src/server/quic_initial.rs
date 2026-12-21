@@ -718,7 +718,7 @@ fn classify_prefix(prefix: &[u8]) -> ReassemblyOutcome {
 
 use crate::traits::BpfOperations;
 use crate::types::{
-    Direction, L4Rule, RuleAction, SniRuleEntry, MAX_ACTIONS_PER_RULE, SNI_MATCH_EXACT,
+    Direction, RuleAction, SniPendingEntry, SniRuleEntry, MAX_ACTIONS_PER_RULE, SNI_MATCH_EXACT,
     SNI_MATCH_SUFFIX,
 };
 
@@ -731,43 +731,33 @@ pub struct MatchedSniRule {
     pub actions: Vec<RuleAction>,
 }
 
-/// Look up which SNI rule (if any) the extracted hostname matches and return
-/// the rule's full action list.  Rules are scanned in rule-id order; the
-/// first match wins.  Action sequencing (LOG before DROP, etc.) is the
-/// caller's responsibility — mirroring how the TC SNI path in BPF walks
-/// `actions[0..num_actions]`.
+/// Find the SNI rule (if any) that decides a QUIC flow with this hostname.
+///
+/// `candidates` are the flow's SNI rules as the data plane queued them
+/// (`quic_inspect_event.cands[]`): already narrowed to the rules that apply to
+/// the flow — its interface, prefixes, ports, QUIC version and MAC — and in
+/// the dst entry's priority order.  The first whose pattern matches wins,
+/// exactly as in the in-kernel TCP SNI path; `None` means the caller applies
+/// the event's fallback verdict.  Action sequencing (LOG before DROP, etc.)
+/// is the caller's responsibility.
 pub fn match_sni_rules(
     sni: &str,
+    candidates: &[SniPendingEntry],
     direction: Direction,
     bpf: &dyn BpfOperations,
 ) -> Result<Option<MatchedSniRule>> {
     let sni_lower = sni.to_ascii_lowercase();
 
-    // Collect candidate UDP rules with sni_match_type != NONE from both v4 and v6 tries.
-    let mut candidates: Vec<L4Rule> = Vec::new();
-    for (_, _, r) in bpf.list_policy_rules_v4(direction)? {
-        if r.sni_match_type != crate::types::SNI_MATCH_NONE && r.protocol == libc::IPPROTO_UDP as u8
-        {
-            candidates.push(r);
-        }
-    }
-    for (_, _, r) in bpf.list_policy_rules_v6(direction)? {
-        if r.sni_match_type != crate::types::SNI_MATCH_NONE && r.protocol == libc::IPPROTO_UDP as u8
-        {
-            candidates.push(r);
-        }
-    }
-    candidates.sort_by_key(|r| r.rule_id);
-
-    for r in candidates {
-        let rule_id = r.rule_id;
+    for c in candidates {
+        let rule_id = c.rule_id;
         let entry = match bpf.lookup_sni_rule(rule_id, direction)? {
             Some(e) => e,
+            // Rule deleted since the packet was queued: it no longer applies.
             None => continue,
         };
         if sni_entry_matches(&sni_lower, &entry) {
-            let n = (r.num_actions as usize).min(MAX_ACTIONS_PER_RULE as usize);
-            let actions = r.actions[..n].to_vec();
+            let n = (c.num_actions as usize).min(MAX_ACTIONS_PER_RULE as usize);
+            let actions = c.actions[..n].to_vec();
             return Ok(Some(MatchedSniRule { rule_id, actions }));
         }
     }
@@ -801,7 +791,7 @@ fn sni_entry_matches(sni_lower: &str, entry: &SniRuleEntry) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// RFC 9001 §A.1 — known Initial keys derived from
@@ -887,8 +877,9 @@ mod tests {
 
     // ── helpers ──────────────────────────────────────────────────────────
 
-    /// The complete client Initial packet from RFC 9001 §A.2.
-    fn rfc9001_a2_packet() -> Vec<u8> {
+    /// The complete client Initial packet from RFC 9001 §A.2 (DCID
+    /// 8394c8f03e515708, SNI "example.com").
+    pub(crate) fn rfc9001_a2_packet() -> Vec<u8> {
         // Hex string straight from the RFC.
         const HEX: &str = concat!(
             "c000000001088394c8f03e5157080000449e7b9aec34d1b1c98dd7689fb8ec11",

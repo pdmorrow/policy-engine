@@ -872,6 +872,16 @@ struct policy_event {
  * QUIC_INSPECT_PAYLOAD_MAX is sized to the minimum RFC 9000 Initial datagram
  * (1200 bytes plus headroom for QUIC header) — sufficient for any ClientHello
  * that fits in a single Initial, and keeps ringbuf / per-CPU memory bounded.
+ *
+ * The event also carries the policy decision inputs, so userspace decides the
+ * flow exactly as the in-kernel TCP SNI path would:
+ *   - cands[0..cand_count): the SNI rules that apply to this flow (interface,
+ *     prefixes, ports, QUIC version and MAC already checked), in the dst
+ *     entry's priority order — the flow's sni_pending[] queue.  The first
+ *     whose pattern matches the SNI decides; its actions are copied here so
+ *     userspace needs no rule-table scan.
+ *   - fallback_action / fallback_rule_id: PASS or DROP for when none of them
+ *     matches (or the ClientHello has no SNI) — see *_sni_no_match_action.
  */
 #define QUIC_INSPECT_PAYLOAD_MAX 1280
 #define QUIC_INSPECT_MAX_DCID_LEN 20 /* RFC 9000: max DCID length */
@@ -885,9 +895,13 @@ struct quic_inspect_event {
   __u16 payload_off;    /* Offset of UDP payload (QUIC header start) */
   __u16 payload_len;    /* Bytes captured in payload[] */
   __u8 dcid_len;        /* 1..QUIC_INSPECT_MAX_DCID_LEN */
-  __u8 _pad[7];
+  __u8 cand_count;      /* Valid entries in cands[] (1..MAX_L4_RULES) */
+  __u8 _pad[2];
+  __u32 fallback_action; /* ACTION_PASS / ACTION_DROP on no SNI match */
   __u8 dcid[QUIC_INSPECT_MAX_DCID_LEN];
   __u8 payload[QUIC_INSPECT_PAYLOAD_MAX];
+  __u64 fallback_rule_id; /* Rule deciding fallback_action (0 = default) */
+  struct sni_pending_entry cands[MAX_L4_RULES];
 } __attribute__((packed));
 
 /* XDP attach modes */

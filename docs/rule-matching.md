@@ -528,8 +528,10 @@ parsed a ClientHello and none of the queued SNI rules matched:
 The verdict is cached (`SNI_VERDICT_TTL_NS`). Segments before the ClientHello
 (SYN, ACK, …) are passed without caching, since the SNI isn't known yet.
 
-QUIC differs today: the userspace inspector writes PASS when no SNI rule
-matches.
+QUIC flows are decided the same way, by the userspace inspector: the BPF
+Initial inspector computes this no-match verdict and ships it with the flow's
+queued SNI rules (see [UDP/QUIC path](#udpquic-path)). A QUIC ClientHello with
+no SNI extension gets the no-match verdict too.
 
 #### `match_sni_in_packet`
 
@@ -606,7 +608,8 @@ when a UDP packet matches a rule whose `sni_match_type` is non-zero.
 | 4 | Version is `0x00000001` (v1) or `0x6b3343cf` (v2) | pass |
 | 5 | Long-header type matches Initial (v1: `0b00`, v2: `0b01`) | pass |
 | 6 | `1 ≤ dcid_len ≤ 20` | pass |
-| 7 | Reserve a `quic_inspect_event` on the ringbuf, fill 5-tuple + version + first ≤ 1280 B of payload, submit | drop the inspection; userspace picks up the next Initial in the burst |
+| 7 | Compute the no-match verdict (`*_sni_no_match_action`, as on the TCP path) | — |
+| 8 | Reserve a `quic_inspect_event` on the ringbuf, fill 5-tuple + version + first ≤ 1280 B of payload + the queued SNI rules (`sni_pending[]`, with actions) + the no-match verdict, submit | drop the inspection; userspace picks up the next Initial in the burst |
 
 The BPF program **does not seed a verdict**. Modern Firefox/Chrome spread the
 ClientHello across multiple Initials with deliberately gappy, out-of-order
@@ -700,7 +703,7 @@ DCID)`, owned by the per-direction consumer task. For each Initial:
 3. Re-walk chunks in offset order to produce the largest contiguous prefix from
    offset 0 and classify:
    - `Sni(name)` — full CH, `server_name` found. Entry removed; verdict written.
-   - `NoSni` — full CH, no `server_name`. Entry removed; PASS verdict written.
+   - `NoSni` — full CH, no `server_name`. Entry removed; the event's no-match verdict written.
    - `Partial { have, need }` — TLS handshake header parsed; awaiting body. Entry retained.
    - `NeedMore { contiguous }` — < 4 bytes contiguous from 0; can't even read the handshake length. Entry retained.
    - `NotClientHello` — contiguous prefix exists but first byte isn't `0x01`. Entry removed; no verdict (L4 path keeps handling the flow normally).
@@ -721,12 +724,15 @@ extensions`, then a linear scan for the `server_name` extension (type `0x0000`,
 RFC 6066 §3). Only the first `host_name` entry is returned. No external TLS
 parser dependency.
 
-`match_sni_rules` walks `list_policy_rules_v4` + `list_policy_rules_v6`, filters
-to UDP rules with `sni_match_type != SNI_MATCH_NONE`, looks up each matching
-rule's `SniRuleEntry`, and returns the first match's full action list (scanned
-in `rule_id` order for determinism). The caller runs the standard action loop.
-The map mirror is the same `sni_rules` (XDP) / `tc_sni_rules` (TC) map the TCP
-path uses, so userspace and the BPF inspector see exactly the same patterns.
+`match_sni_rules` tries only the SNI rules the data plane queued for the flow
+(`quic_inspect_event.cands[]`) — already narrowed by interface, prefixes,
+ports, QUIC version and MAC — in their priority order, looks up each one's
+`SniRuleEntry`, and returns the first match's action list (as carried in the
+event). The caller runs the standard action loop. If none matches, the flow gets
+the event's no-match verdict (`fallback_action`; see
+[When no SNI rule matches](#when-no-sni-rule-matches)). The pattern map is the
+same `sni_rules` (XDP) / `tc_sni_rules` (TC) map the TCP path uses, so userspace
+and the BPF inspector see exactly the same patterns.
 
 ### Limitations
 
