@@ -1369,6 +1369,38 @@ static __always_inline int match_quic_version(__u16 pkt_flags,
 }
 
 /*
+ * Result bits of the *_lookup_rule_matches predicates.
+ *
+ * RULE_MATCHES:   the rule applies to this packet.
+ * RULE_PER_PACKET: whether it applies was decided by something the verdict
+ *                 cache key (5-tuple + ifindex) does not carry, so a verdict
+ *                 the rule took part in must not be cached for the flow.
+ */
+#define RULE_MATCHES 1
+#define RULE_PER_PACKET 2
+
+/*
+ * Does this rule's say in the verdict depend on per-packet state outside the
+ * verdict cache key?  l4_ok / quic_ok are match_l4 / match_quic_version for
+ * the packet.  A rule that fails match_l4 is decided by the 5-tuple alone, so
+ * it never does.  Past that:
+ *
+ *   - MAC criteria, matched or not: L2 addresses can differ per packet on one
+ *     5-tuple (the case MAC rules exist for is a host spoofing another's IP),
+ *     so a cached verdict would apply one MAC's decision to every MAC.
+ *   - a QUIC version the packet fails: a non-QUIC datagram (or a short-header
+ *     one, which carries no version) on the flow would cache a verdict the
+ *     rule took no part in, and a later Initial would ride it past the rule.
+ *     A QUIC version that *matches* is cacheable, and has to be: short-header
+ *     packets can only get the rule's verdict from the cache seeded by the
+ *     flow's long-header packets.
+ */
+static __always_inline int rule_per_packet(int l4_ok, int quic_ok,
+                                           __u8 mac_match_flags) {
+  return l4_ok && (mac_match_flags || !quic_ok);
+}
+
+/*
  * End of an IPv6 packet's L3 payload, as an offset from its IPv6 header.
  * payload_len bounds the header chain and L4 size checks, as tot_len does for
  * IPv4 (Ethernet padding can make data_end overshoot the packet).

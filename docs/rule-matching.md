@@ -248,6 +248,18 @@ Three classes of writer populate it:
    `process_rule_actions` so those flows keep re-evaluating every packet
    (per-packet logging, IPS mirroring). SNI rules go through the tail-call path
    and are seeded there.
+
+   Neither is a verdict seeded when it depends on per-packet state that the
+   5-tuple key doesn't carry (`rule_per_packet`), whether the rule was in the
+   entry the walk selected or in a more specific one it fell through:
+   - **MAC criteria, matched or not.** Frames from different MACs can share
+     a 5-tuple (a host spoofing another's IP is what MAC rules are for), so a
+     cached verdict would hand one MAC's decision to all of them. Flows that
+     meet a MAC rule re-walk the trie on every packet.
+   - **A QUIC version the packet fails.** Otherwise a non-QUIC (or short-header)
+     datagram would cache PASS, and the flow's later Initials would ride it
+     past the rule. A version that *matches* is cached: short-header packets
+     carry no version and get the rule's verdict only through the cache.
 2. **SNI inspectors** — `xdp_sni_inspect` / `tc_sni_inspect` (TCP) and
    `process_quic_sample` (UDP/QUIC) after the ClientHello is matched.
 3. **Suricata IPS** — the EVE consumer writes DROP verdicts; the `INSPECT`

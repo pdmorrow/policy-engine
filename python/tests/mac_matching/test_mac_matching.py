@@ -28,13 +28,17 @@ Tests cover:
 
   Fallthrough
   - A more specific rule whose MAC doesn't match doesn't shadow a broader rule
+
+  Verdict cache
+  - Frames from another MAC on the same 5-tuple don't reuse a verdict cached
+    for the first MAC (fall-through PASS, allow-listed MAC PASS, egress)
 """
 
 import logging
 import time
 
 from netsim.testkit.nping_utils import send_tcp_syn
-from policy_engine_client.engine.cli.client import AddRuleOptions
+from policy_engine_client.engine.cli.client import AddRuleOptions, PolicyAction
 
 logger = logging.getLogger(__name__)
 
@@ -858,4 +862,288 @@ class TestMacMismatchFallsThrough:
         assert drops_delta >= packets_to_send, (
             f"Expected the subnet DROP rule to apply to all {packets_to_send} "
             f"packets once the /32 rule's MAC didn't match, got {drops_delta} drops"
+        )
+
+
+# Sends COUNT UDP/IPv4 frames from an AF_PACKET socket, so the source MAC is
+# whatever the test asks for, not the interface's.  Fixed ports keep every
+# frame, whichever MAC it carries, on one 5-tuple.
+_FRAME_SENDER = """
+import errno, socket, struct, time
+
+IFACE, SRC_MAC, DST_MAC = {iface!r}, {src_mac!r}, {dst_mac!r}
+SRC, DST, SPORT, DPORT, COUNT = {src!r}, {dst!r}, {sport}, {dport}, {count}
+
+def csum(b):
+    s = sum(struct.unpack('!%dH' % (len(b) // 2), b))
+    s = (s >> 16) + (s & 0xffff)
+    return ~(s + (s >> 16)) & 0xffff
+
+mac = lambda m: bytes.fromhex(m.replace(':', ''))
+payload = b'verdict-cache' * 4
+udp = struct.pack('!HHHH', SPORT, DPORT, 8 + len(payload), 0) + payload
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind((IFACE, 0))
+for i in range(COUNT):
+    ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), 0x6000 + i, 0, 64,
+                     17, 0, socket.inet_aton(SRC), socket.inet_aton(DST))
+    ip = ip[:10] + struct.pack('!H', csum(ip)) + ip[12:]
+    try:
+        s.send(mac(DST_MAC) + mac(SRC_MAC) + b'\\x08\\x00' + ip + udp)
+    except OSError as e:
+        # A TC egress drop reaches a packet socket as ENOBUFS: the frame was
+        # sent, and policy dropped it, which is what the test counts.
+        if e.errno != errno.ENOBUFS:
+            raise
+    time.sleep(0.05)
+s.close()
+"""
+
+_SPOOF_MAC = "de:ad:be:ef:00:08"
+_FLOW_SPORT = 41808
+_FLOW_DPORT = 9808
+_FRAMES = 3
+
+
+def _send_frames(sender, iface, src_mac, dst_mac, src, dst) -> None:
+    script = _FRAME_SENDER.format(
+        iface=iface,
+        src_mac=src_mac,
+        dst_mac=dst_mac,
+        src=str(src),
+        dst=str(dst),
+        sport=_FLOW_SPORT,
+        dport=_FLOW_DPORT,
+        count=_FRAMES,
+    )
+    sender.ssh_command_with_stdin("sudo python3 -", stdin_data=script, timeout=15)
+
+
+# Counts UDP datagrams that reach DPORT on the receiver for SECS seconds and
+# writes the count to OUT.  Started in the background before the frames are
+# sent, so the test can tell what got through the datapath without relying on
+# interface-wide drop counters (under a default DROP those also count whatever
+# unrelated traffic the interface sees).
+_RECEIVER = """
+import socket, time
+DPORT, SECS, OUT = {dport}, {secs}, {out!r}
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('', DPORT))
+n, end = 0, time.monotonic() + SECS
+while (left := end - time.monotonic()) > 0:
+    s.settimeout(left)
+    try:
+        s.recv(2048)
+        n += 1
+    except socket.timeout:
+        break
+open(OUT, 'w').write(str(n))
+"""
+_RECEIVER_OUT = "/tmp/pe_verdict_cache_rx"
+_RECEIVER_SECS = 4
+
+
+def _received_for(receiver, send) -> int:
+    """Datagrams that reached _FLOW_DPORT on receiver while send() ran."""
+    script = _RECEIVER.format(dport=_FLOW_DPORT, secs=_RECEIVER_SECS, out=_RECEIVER_OUT)
+    receiver.ssh_command(f"rm -f {_RECEIVER_OUT}")
+    receiver.ssh_command(
+        f"cat > /tmp/pe_verdict_cache_rx.py <<'PYEOF'\n{script}\nPYEOF\n"
+        f"nohup python3 /tmp/pe_verdict_cache_rx.py </dev/null >/dev/null 2>&1 &"
+    )
+    time.sleep(0.5)
+    send()
+    time.sleep(_RECEIVER_SECS)
+    out = receiver.ssh_command(f"cat {_RECEIVER_OUT} 2>/dev/null || echo -1").strip()
+    return int(out)
+
+
+def _drops_for(policy_client, if_name, direction, send) -> int:
+    before = policy_client.get_stats(if_name, direction=direction).global_stats
+    send()
+    time.sleep(0.5)
+    after = policy_client.get_stats(if_name, direction=direction).global_stats
+    return after.policy_drops - before.policy_drops
+
+
+class TestMacVerdictCache:
+    """A cached flow verdict must not outlive the MAC it was decided for.
+
+    The verdict cache is keyed on 5-tuple + ifindex, not MAC.  It used to cache
+    whatever the first packet of a flow got, so a frame with a different
+    source MAC on the same 5-tuple reused that verdict and never met the rule
+    that was written for its MAC.  Verdicts a MAC rule took part in are no
+    longer cached.
+    """
+
+    def test_ingress_spoofed_mac_does_not_ride_fallthrough_pass(
+        self,
+        nodes,
+        policy_client,
+        attached_ingress,
+        clean_ingress_rules,
+        server_interface,
+        client_interface,
+        client_ip_v4,
+        server_ip_v4,
+        client_network_v4,
+        client_mac,
+        server_mac,
+    ):
+        """DROP rule for a spoofed src MAC; default PASS.
+
+        The real MAC's frames fall through to PASS.  The spoofed MAC's frames
+        on the same 5-tuple must still be dropped.
+        """
+        client = nodes["client"]
+        result = policy_client.add_rule(
+            AddRuleOptions(
+                interface=attached_ingress,
+                src=client_network_v4,
+                protocol="udp",
+                dport=_FLOW_DPORT,
+                actions=[("drop", 0)],
+                rule_id=98070,
+                src_mac=_SPOOF_MAC,
+            ),
+            direction="ingress",
+        )
+        assert result.success, f"Failed to add MAC DROP rule: {result.message}"
+
+        def send(src_mac):
+            return lambda: _send_frames(
+                client,
+                client_interface.if_name,
+                src_mac,
+                server_mac,
+                client_ip_v4,
+                server_ip_v4,
+            )
+
+        real = _drops_for(
+            policy_client, server_interface.if_name, "ingress", send(client_mac)
+        )
+        assert real == 0, f"real-MAC frames should pass, got {real} drops"
+
+        spoofed = _drops_for(
+            policy_client, server_interface.if_name, "ingress", send(_SPOOF_MAC)
+        )
+        logger.info(f"Ingress spoofed MAC after real-MAC PASS: drops={spoofed}")
+        assert spoofed >= _FRAMES, (
+            f"spoofed-MAC frames on the real MAC's 5-tuple got {spoofed}/{_FRAMES} "
+            f"drops: they reused the PASS cached for the real MAC"
+        )
+
+    def test_ingress_spoofed_mac_does_not_ride_allowlisted_mac_pass(
+        self,
+        nodes,
+        policy_client,
+        attached_ingress,
+        clean_ingress_rules,
+        server_interface,
+        client_interface,
+        client_ip_v4,
+        server_ip_v4,
+        client_network_v4,
+        client_mac,
+        server_mac,
+    ):
+        """PASS rule for the client's real MAC; default DROP.
+
+        The real MAC's frames match and pass.  The spoofed MAC's frames on the
+        same 5-tuple don't match, so the default DROP must apply.
+        """
+        client = nodes["client"]
+        result = policy_client.add_rule(
+            AddRuleOptions(
+                interface=attached_ingress,
+                src=client_network_v4,
+                protocol="udp",
+                dport=_FLOW_DPORT,
+                actions=[("pass", 0)],
+                rule_id=98071,
+                src_mac=client_mac,
+            ),
+            direction="ingress",
+        )
+        assert result.success, f"Failed to add MAC PASS rule: {result.message}"
+        policy_client.set_default_action(
+            PolicyAction.DROP, direction="ingress", interface=server_interface.if_name
+        )
+
+        def send(src_mac):
+            return lambda: _send_frames(
+                client,
+                client_interface.if_name,
+                src_mac,
+                server_mac,
+                client_ip_v4,
+                server_ip_v4,
+            )
+
+        server = nodes["server"]
+        real = _received_for(server, send(client_mac))
+        assert real == _FRAMES, (
+            f"allow-listed MAC's frames should all arrive, got {real}/{_FRAMES}"
+        )
+
+        spoofed = _received_for(server, send(_SPOOF_MAC))
+        logger.info(f"Ingress spoofed MAC after allow-listed PASS: received={spoofed}")
+        assert spoofed == 0, (
+            f"{spoofed}/{_FRAMES} spoofed-MAC frames on the allow-listed MAC's "
+            f"5-tuple got through: they reused its cached PASS"
+        )
+
+    def test_egress_spoofed_mac_does_not_ride_fallthrough_pass(
+        self,
+        nodes,
+        policy_client,
+        attached_egress,
+        clean_egress_rules,
+        server_interface,
+        server_ip_v4,
+        server_network_v4,
+        client_ip_v4,
+        client_mac,
+        server_mac,
+    ):
+        """Egress mirror: DROP rule for a spoofed src MAC; default PASS."""
+        server = nodes["server"]
+        result = policy_client.add_rule(
+            AddRuleOptions(
+                interface=attached_egress,
+                src=server_network_v4,
+                protocol="udp",
+                dport=_FLOW_DPORT,
+                actions=[("drop", 0)],
+                rule_id=98072,
+                src_mac=_SPOOF_MAC,
+            ),
+            direction="egress",
+        )
+        assert result.success, f"Failed to add MAC DROP rule: {result.message}"
+
+        def send(src_mac):
+            return lambda: _send_frames(
+                server,
+                server_interface.if_name,
+                src_mac,
+                client_mac,
+                server_ip_v4,
+                client_ip_v4,
+            )
+
+        real = _drops_for(
+            policy_client, server_interface.if_name, "egress", send(server_mac)
+        )
+        assert real == 0, f"real-MAC frames should pass, got {real} drops"
+
+        spoofed = _drops_for(
+            policy_client, server_interface.if_name, "egress", send(_SPOOF_MAC)
+        )
+        logger.info(f"Egress spoofed MAC after real-MAC PASS: drops={spoofed}")
+        assert spoofed >= _FRAMES, (
+            f"spoofed-MAC frames on the real MAC's 5-tuple got {spoofed}/{_FRAMES} "
+            f"drops: they reused the PASS cached for the real MAC"
         )

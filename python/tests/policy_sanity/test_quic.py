@@ -8,9 +8,12 @@ Tests:
 - QUIC rule creation is rejected with TCP/ICMP protocols
 - Listed rules include quic_version field
 - Plain UDP rules without QUIC filter have no quic_version
+- A QUIC-version DROP rule still applies to a flow whose first datagram was
+  not QUIC (the verdict cache must not keep that datagram's PASS)
 """
 
 import logging
+import time
 
 from policy_engine_client.engine.cli.client import AddRuleOptions
 
@@ -203,3 +206,127 @@ class TestQuicRuleOutput:
         rules = policy_client.list_rules(direction="ingress")
         versions = {r.quic_version for r in rules if r.quic_version is not None}
         assert versions == {"v1", "v2"}, f"Expected {{v1, v2}}, got {versions}"
+
+
+# Sends COUNT UDP datagrams from one fixed source port, so they share a
+# 5-tuple.  KIND selects the payload: "plain" starts with 0x00 (not QUIC);
+# "initial" is a QUIC v1 long header (0xc0 + version 0x00000001), which is all
+# the datapath's QUIC detection reads.
+_UDP_SENDER = """
+import socket, time
+
+DST, SPORT, DPORT, KIND, COUNT = {dst!r}, {sport}, {dport}, {kind!r}, {count}
+if KIND == 'initial':
+    payload = bytes([0xc0, 0, 0, 0, 1]) + bytes(1195)
+else:
+    payload = bytes(64)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('', SPORT))
+for _ in range(COUNT):
+    s.sendto(payload, (DST, DPORT))
+    time.sleep(0.05)
+s.close()
+"""
+
+_QUIC_SPORT = 41443
+_QUIC_DPORT = 443
+_DATAGRAMS = 3
+
+
+def _quic_drops(policy_client, if_name, direction, sender, dst, kind) -> int:
+    before = policy_client.get_stats(if_name, direction=direction).global_stats
+    script = _UDP_SENDER.format(
+        dst=str(dst), sport=_QUIC_SPORT, dport=_QUIC_DPORT, kind=kind, count=_DATAGRAMS
+    )
+    sender.ssh_command_with_stdin("python3 -", stdin_data=script, timeout=15)
+    time.sleep(0.5)
+    after = policy_client.get_stats(if_name, direction=direction).global_stats
+    return after.policy_drops - before.policy_drops
+
+
+class TestQuicVerdictCache:
+    """A QUIC-version rule the first datagram fails must not be cached past.
+
+    The verdict cache is keyed on the 5-tuple, not the QUIC header.  A non-QUIC
+    datagram used to cache PASS for the flow, and QUIC Initials sent on the
+    same 5-tuple afterwards rode it past a QUIC-version DROP rule.
+    """
+
+    def test_ingress_quic_drop_applies_after_plain_udp(
+        self,
+        nodes,
+        policy_client,
+        attached_ingress,
+        clean_ingress_rules,
+        server_interface,
+        server_ip_v4,
+    ):
+        """udp/443 QUIC v1 DROP rule; default PASS; plain UDP, then Initials."""
+        result = policy_client.add_rule(
+            AddRuleOptions(
+                interface=attached_ingress,
+                protocol="udp",
+                dport=_QUIC_DPORT,
+                actions=[("drop", 0)],
+                rule_id=98080,
+                quic_version="v1",
+            ),
+            direction="ingress",
+        )
+        assert result.success, f"Failed to add QUIC DROP rule: {result.message}"
+
+        args = (
+            policy_client,
+            server_interface.if_name,
+            "ingress",
+            nodes["client"],
+            server_ip_v4,
+        )
+        plain = _quic_drops(*args, "plain")
+        assert plain == 0, f"non-QUIC datagrams should pass, got {plain} drops"
+        initial = _quic_drops(*args, "initial")
+        logger.info(f"Ingress QUIC v1 Initials after plain UDP: drops={initial}")
+        assert initial >= _DATAGRAMS, (
+            f"QUIC v1 Initials got {initial}/{_DATAGRAMS} drops: they reused the "
+            f"PASS cached for the flow's non-QUIC datagrams"
+        )
+
+    def test_egress_quic_drop_applies_after_plain_udp(
+        self,
+        nodes,
+        policy_client,
+        attached_egress,
+        clean_egress_rules,
+        server_interface,
+        client_ip_v4,
+    ):
+        """Egress mirror: the server sends plain UDP, then Initials."""
+        result = policy_client.add_rule(
+            AddRuleOptions(
+                interface=attached_egress,
+                protocol="udp",
+                dport=_QUIC_DPORT,
+                actions=[("drop", 0)],
+                rule_id=98081,
+                quic_version="v1",
+            ),
+            direction="egress",
+        )
+        assert result.success, f"Failed to add QUIC DROP rule: {result.message}"
+
+        args = (
+            policy_client,
+            server_interface.if_name,
+            "egress",
+            nodes["server"],
+            client_ip_v4,
+        )
+        plain = _quic_drops(*args, "plain")
+        assert plain == 0, f"non-QUIC datagrams should pass, got {plain} drops"
+        initial = _quic_drops(*args, "initial")
+        logger.info(f"Egress QUIC v1 Initials after plain UDP: drops={initial}")
+        assert initial >= _DATAGRAMS, (
+            f"QUIC v1 Initials got {initial}/{_DATAGRAMS} drops: they reused the "
+            f"PASS cached for the flow's non-QUIC datagrams"
+        )
