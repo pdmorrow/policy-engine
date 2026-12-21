@@ -573,19 +573,24 @@ fib_config_lookup(void *map, __u32 ifindex) {
 }
 
 /*
- * Per-interface default action entry (default_action / tc_default_action
- * ARRAY maps).  Same slot-aliasing scheme as fib_config: slot = ifindex %
- * MAX_INTERFACES, ifindex records the owner, mismatch or zero-initialised
- * slot falls back to ACTION_PASS via default_action_lookup.
+ * Per-interface default action (default_action / tc_default_action HASH
+ * maps), keyed by the raw ifindex.  Deliberately not the fib_config
+ * `ifindex % MAX_INTERFACES` ARRAY scheme: there two interfaces sharing a
+ * slot overwrite each other, which for a security default silently turns
+ * the loser's DROP into PASS.  A hash costs one non-inlined lookup, paid only
+ * on the no-rule-match path (whose verdict is then cached per flow).  A full
+ * map fails the userspace update instead of evicting a sibling.  Keep in
+ * sync with MAX_DEFAULT_ACTION_IFACES in src/types.rs.
  */
+#define MAX_DEFAULT_ACTION_IFACES 256
+
 struct default_action_entry {
   __u32 action;  /* ACTION_PASS / ACTION_DROP */
-  __u32 ifindex; /* raw ifindex that owns this ARRAY slot */
+  __u32 ifindex; /* the key, repeated; checked as a cheap sanity guard */
 } __attribute__((packed));
 
 static __always_inline __u32 default_action_lookup(void *map, __u32 ifindex) {
-  __u32 slot = ifindex % MAX_INTERFACES;
-  const struct default_action_entry *da = bpf_map_lookup_elem(map, &slot);
+  const struct default_action_entry *da = bpf_map_lookup_elem(map, &ifindex);
   if (!da || da->ifindex != ifindex)
     return ACTION_PASS;
   return da->action;

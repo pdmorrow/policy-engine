@@ -46,6 +46,11 @@ pub mod tail_call_features {
 /// MAX_INTERFACES`).  Keep in sync with MAX_INTERFACES in policy_common.h.
 pub const MAX_INTERFACES: u32 = 16;
 
+/// Capacity of the default_action / tc_default_action HASH maps (keyed by raw
+/// ifindex, so no slot aliasing).  Keep in sync with MAX_DEFAULT_ACTION_IFACES
+/// in policy_common.h.
+pub const MAX_DEFAULT_ACTION_IFACES: u32 = 256;
+
 /// Local endpoint of the inspect veth pair (TC clone-redirect target).
 pub const INSPECT_VETH_LOCAL: &str = "pe-inspect0";
 /// Peer endpoint of the inspect veth pair (Suricata listens here).
@@ -235,9 +240,9 @@ impl FibConfig {
 unsafe impl plain::Plain for FibConfig {}
 
 /// Per-interface default action entry (must match struct default_action_entry
-/// in policy_common.h).  Same ARRAY slot-aliasing scheme as FibConfig:
-/// slot = ifindex % MAX_INTERFACES, `ifindex` records the owner, and the BPF
-/// side falls back to ACTION_PASS on a mismatched or zero-initialised slot.
+/// in policy_common.h).  The value of a HASH map keyed by the raw ifindex;
+/// `ifindex` repeats the key and the BPF side falls back to ACTION_PASS on a
+/// missing or mismatched entry.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct DefaultActionEntry {
@@ -2564,13 +2569,24 @@ mod tests {
         }
 
         /// Guards the layout contract with struct fib_config /
-        /// struct default_action_entry in policy_common.h (ARRAY map values;
-        /// the last u32 of each is the owner ifindex used for the
-        /// slot-aliasing guard).
+        /// struct default_action_entry in policy_common.h (map values; the
+        /// last u32 of each is the owner ifindex).
         #[test]
         fn per_interface_config_entries_match_bpf_struct_size() {
             assert_eq!(std::mem::size_of::<FibConfig>(), 4 * 4);
             assert_eq!(std::mem::size_of::<DefaultActionEntry>(), 2 * 4);
+        }
+
+        /// The default_action HASH capacity must match the BPF header.
+        #[test]
+        fn max_default_action_ifaces_matches_bpf_header() {
+            let header = include_str!("bpf/include/policy_common.h");
+            let line = header
+                .lines()
+                .find(|l| l.starts_with("#define MAX_DEFAULT_ACTION_IFACES "))
+                .expect("MAX_DEFAULT_ACTION_IFACES in policy_common.h");
+            let value: u32 = line.split_whitespace().nth(2).unwrap().parse().unwrap();
+            assert_eq!(value, MAX_DEFAULT_ACTION_IFACES);
         }
 
         /// Guards the slot→protocol table against the IP_PROTO_SLOT_* defines
