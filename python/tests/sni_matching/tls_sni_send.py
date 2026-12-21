@@ -19,6 +19,7 @@ close is expected and ignored.
 
 Usage:
     tls_sni_send.py <server_ip> <server_port> <sni> [--pad-to N] [--dstopts N]
+                    [--no-sni] [--split N] [--raw TEXT]
 
 `--pad-to N` adds a TLS Padding extension so the assembled record reaches
 at least N bytes.  Used to drive ClientHellos past `SNI_PULL_MAX` so the
@@ -28,6 +29,15 @@ test exercises `bpf_skb_pull_data` on the TC egress path.
 Options header on every segment of the connection, pushing the TCP header N
 bytes deeper into the packet.
 
+`--no-sni` leaves the server_name extension out of the ClientHello.
+
+`--split N` sends the record as two TCP segments, the first N bytes and then
+the rest (TCP_NODELAY plus a pause in between keeps the kernel from merging
+them).  A small N puts the SNI in the second segment.
+
+`--raw TEXT` sends TEXT instead of a ClientHello (the `sni` argument is then
+ignored): a flow whose first payload isn't TLS.
+
 Exits 0 on send success, 1 on any failure.
 """
 
@@ -35,6 +45,7 @@ import argparse
 import ipaddress
 import socket
 import sys
+import time
 
 try:
     # scapy's TLS layer must be imported under its full path; the top-level
@@ -69,10 +80,16 @@ _SUPPORTED_GROUPS = [0x001D, 0x0017]
 _SIG_ALGS = [0x0403, 0x0804, 0x0401]
 
 
-def _build_clienthello(sni: str, pad_to: int) -> bytes:
+def _build_clienthello(sni: str, pad_to: int, with_sni: bool = True) -> bytes:
     """Assemble a TLS ClientHello record carrying `sni`, optionally padded."""
-    extensions = [
-        TLS_Ext_ServerName(servernames=[ServerName(servername=sni.encode())]),
+    extensions = (
+        [
+            TLS_Ext_ServerName(servernames=[ServerName(servername=sni.encode())]),
+        ]
+        if with_sni
+        else []
+    )
+    extensions += [
         TLS_Ext_SupportedVersion_CH(versions=_SUPPORTED_VERSIONS),
         TLS_Ext_SupportedGroups(groups=_SUPPORTED_GROUPS),
         TLS_Ext_SignatureAlgorithms(sig_algs=_SIG_ALGS),
@@ -149,6 +166,22 @@ def main() -> int:
         help="IPv6 only: add an N-byte Destination Options header to every "
         "segment (needs CAP_NET_RAW).",
     )
+    parser.add_argument(
+        "--no-sni",
+        action="store_true",
+        help="Leave the server_name extension out of the ClientHello.",
+    )
+    parser.add_argument(
+        "--split",
+        type=int,
+        default=0,
+        help="Send the first N bytes and the rest as separate TCP segments.",
+    )
+    parser.add_argument(
+        "--raw",
+        default=None,
+        help="Send this text instead of a ClientHello.",
+    )
     args = parser.parse_args()
     v6 = ipaddress.ip_address(args.server_ip).version == 6
     if args.dstopts and not v6:
@@ -156,7 +189,10 @@ def main() -> int:
         return 1
 
     try:
-        wire = _build_clienthello(args.sni, args.pad_to)
+        if args.raw is not None:
+            wire = args.raw.encode()
+        else:
+            wire = _build_clienthello(args.sni, args.pad_to, not args.no_sni)
     except Exception as e:
         print(f"clienthello build failed: {e}", file=sys.stderr)
         return 1
@@ -183,7 +219,13 @@ def main() -> int:
             print(f"tcp connect failed: {e}", file=sys.stderr)
             return 1
 
-        sock.sendall(wire)
+        if 0 < args.split < len(wire):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.sendall(wire[: args.split])
+            time.sleep(0.3)
+            sock.sendall(wire[args.split :])
+        else:
+            sock.sendall(wire)
         print(
             f"sent {len(wire)} bytes to {args.server_ip}:{args.server_port} sni={args.sni}"
         )

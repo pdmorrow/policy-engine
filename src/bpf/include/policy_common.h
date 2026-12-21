@@ -1019,17 +1019,37 @@ struct quic_inspect_event {
   } while (0)
 
 /*
+ * Non-zero if the TCP segment at l4_off carries payload.  l3_end is the
+ * offset from data at which the L3 datagram ends; 0 means unknown (BIG TCP /
+ * jumbogram length 0), counted as payload.  An unreadable TCP header also
+ * counts as payload: the answer settles a flow's SNI verdict, so doubt must
+ * not leave the flow undecided (see *_sni_exhausted_action).
+ */
+static __always_inline int tcp_has_payload(const void *data,
+                                           const void *data_end, __u32 l4_off,
+                                           __u32 l3_end) {
+  if (l3_end == 0 || l4_off > MAX_L4_OFF)
+    return 1;
+  const __u8 *tcp = (const __u8 *)data + l4_off;
+  if ((const void *)(tcp + 13) > data_end)
+    return 1;
+  __u32 tcp_end = l4_off + ((tcp[12] >> 4) & 0xf) * 4;
+  return l3_end > tcp_end;
+}
+
+/*
  * Parse the TLS ClientHello in the TCP payload and match its SNI extension
  * against the given rule.
  *
  * Return values:
  *   1  — SNI found and matches the rule pattern (apply rule action)
  *   0  — packet is not a TLS ClientHello, has no SNI extension, or the packet
- *         is truncated before the SNI can be read (fail-closed: callers should
- *         apply the rule action — non-TLS traffic matching by IP/port gets the
- *         configured action without SNI exemption)
+ *         is truncated before the SNI can be read: the SNI is not proven, so
+ *         the rule does not match.  If the segment carries payload, the
+ *         flow's SNI is settled as "no match" (a ClientHello split across
+ *         segments included) — see *_sni_exhausted_action
  *  -1  — SNI extension found but the hostname does not match the rule pattern
- *         (fail-open: a different site, callers should skip this rule)
+ *         (a different site, callers should skip this rule)
  *
  * Uses a forward packet-pointer walk with an asm barrier (cur4 approach) for
  * the extension scan so the BPF verifier can track the readable-range (r)

@@ -228,10 +228,10 @@ struct pkt_meta {
   __u8 sni_count;                                     /* 1  byte  — number of valid entries in sni_pending */
   __u8 sni_idx;                                       /* 1  byte  — next entry for xdp_sni_inspect to check */
   __u8 sni_seen;                                      /* 1  byte  — non-zero once match_sni_in_packet parsed a
-                                                                     ClientHello (sni_result != 0).  Gates the
-                                                                     no-match PASS verdict write so TCP SYNs
-                                                                     and other non-TLS segments don't poison
-                                                                     the cache before the real CH arrives. */
+                                                                     ClientHello's SNI (sni_result != 0).  If
+                                                                     not, the segment settles the flow only if
+                                                                     it has payload: see
+                                                                     xdp_sni_exhausted_action. */
   __u16 l3_off;                                       /* 2  bytes — L3 header offset (for FIB forwarding in tail calls) */
   __u16 eth_proto;                                    /* 2  bytes — ethertype after VLAN stripping (for FIB forwarding) */
   struct sni_pending_entry sni_pending[MAX_L4_RULES]; /* 8 × 80 = 640 bytes */
@@ -600,41 +600,82 @@ static __always_inline __u32 xdp_sni_no_match_action(struct xdp_md *ctx,
 }
 
 /*
+ * End of the L3 datagram as an offset from the start of the frame, for
+ * tcp_has_payload: XDP sees Ethernet padding on short frames, so the frame
+ * length can't stand in for it.  0 if unknown.
+ */
+static __always_inline __u32 xdp_l3_end(struct xdp_md *ctx,
+                                        const struct pkt_meta *meta) {
+  void *data = (void *)(long)ctx->data;
+  const void *data_end = (void *)(long)ctx->data_end;
+  __u32 l3_off = meta->l3_off;
+  if (l3_off > IP6_WALK_MAX_L3_OFF)
+    return 0;
+  const __u8 *l3 = (const __u8 *)data + l3_off;
+  if ((const void *)(l3 + 6) > data_end)
+    return 0;
+  if (meta->eth_proto == ETH_P_IP) {
+    __u32 tot_len = ((__u32)l3[2] << 8) | l3[3];
+    return tot_len ? l3_off + tot_len : 0;
+  }
+  __u32 plen = ((__u32)l3[4] << 8) | l3[5];
+  return plen ? l3_off + sizeof(struct ipv6hdr) + plen : 0;
+}
+
+/*
  * Verdict for a packet whose queued SNI rules have all been tried without one
- * dropping it.  *rule_id is the deciding rule (0 if none).
+ * dropping it.  *rule_id is the deciding rule (0 if none); *cache is set if
+ * the verdict settles the flow and should be cached.
  *
- *   - a queued SNI rule matched (its actions ran, none dropped) → PASS
- *   - no ClientHello parsed on this packet (SYN, ACK, …)       → PASS, and the
- *     caller must not cache it: the SNI isn't known yet
- *   - otherwise                                                  → see
- *     xdp_sni_no_match_action
+ *   - a queued SNI rule matched (its actions ran, none dropped) → PASS, cached
+ *   - no ClientHello parsed, and the flow's verdict is bound to other MACs
+ *                                                                → DROP: SNI
+ *     rules apply and the SNI is unknowable, fail closed
+ *   - no ClientHello parsed, no TCP payload (SYN, pure ACK, …)  → PASS,
+ *     uncached: the SNI isn't known yet
+ *   - otherwise (a ClientHello naming no queued SNI, one without SNI, one
+ *     split so the SNI isn't in this segment, or a first payload that isn't
+ *     TLS at all)                                                → cached, see
+ *     xdp_sni_no_match_action.  The SNI rules can't be proven to apply, so the
+ *     rest of the policy decides; passing instead would let a client through an
+ *     SNI allow-list just by not naming a site.
  */
 static __always_inline __u32 xdp_sni_exhausted_action(struct xdp_md *ctx,
                                                       struct pkt_meta *meta,
                                                       __u64 *rule_id,
-                                                      __u8 *mac_dep) {
+                                                      __u8 *mac_dep,
+                                                      __u8 *cache) {
   *rule_id = 0;
   *mac_dep = meta->sni_mac_dep;
-  if (!meta->sni_seen && meta->sni_mac_mismatch)
-    return ACTION_DROP; /* SNI rules apply, SNI unknowable: fail closed */
-  if (meta->sni_matched || !meta->sni_seen)
+  *cache = 1;
+  if (meta->sni_matched)
     return ACTION_PASS;
+  if (!meta->sni_seen) {
+    if (meta->sni_mac_mismatch)
+      return ACTION_DROP;
+    void *data = (void *)(long)ctx->data;
+    const void *data_end = (void *)(long)ctx->data_end;
+    if (!tcp_has_payload(data, data_end, meta->l4_off, xdp_l3_end(ctx, meta))) {
+      *cache = 0;
+      return ACTION_PASS;
+    }
+  }
   return xdp_sni_no_match_action(ctx, meta, rule_id, mac_dep);
 }
 
 /*
  * Exit xdp_sni_inspect once every queued SNI rule has been tried.  The verdict
- * is cached only when a real ClientHello was parsed on this packet (sni_seen):
- * caching on a pre-handshake segment would fix the flow's verdict before its
- * SNI is known.
+ * is cached unless it came from a pre-handshake segment: caching that would fix
+ * the flow's verdict before its SNI is known.
  */
 #define XDP_SNI_EXHAUSTED(_ctx, _meta, _gs)                                     \
   do {                                                                          \
     __u64 _fb_rule_id = 0;                                                      \
     __u8 _fb_mac_dep = 0;                                                       \
-    __u32 _fb_action =                                                          \
-        xdp_sni_exhausted_action((_ctx), (_meta), &_fb_rule_id, &_fb_mac_dep);  \
-    if ((_meta)->sni_seen)                                                      \
+    __u8 _fb_cache = 0;                                                         \
+    __u32 _fb_action = xdp_sni_exhausted_action(                                \
+        (_ctx), (_meta), &_fb_rule_id, &_fb_mac_dep, &_fb_cache);               \
+    if (_fb_cache)                                                              \
       xdp_sni_write_verdict((_meta), _fb_action, bpf_ktime_get_ns(),            \
                             (_ctx)->ingress_ifindex, _fb_mac_dep);              \
     if (_fb_action == ACTION_DROP) {                                            \
@@ -660,7 +701,8 @@ static __always_inline __u32 xdp_sni_exhausted_action(struct xdp_md *ctx,
  *   - sni_result ==  1  → SNI matches: apply action
  *   - sni_result ==  0  → not TLS / no SNI extension / truncated: SNI cannot
  *                         be proven, so the SNI-conditioned rule does not
- *                         match — skip to next pending rule
+ *                         match — skip to next pending rule (whether that
+ *                         settles the flow: see xdp_sni_exhausted_action)
  *   - sni_result == -1  → different SNI: skip, advance to next pending rule
  */
 SEC("xdp")

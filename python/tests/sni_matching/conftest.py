@@ -21,6 +21,7 @@ and are pushed to the chosen node by the sender fixtures below.
 
 import base64
 import logging
+import shlex
 import subprocess
 import time
 from pathlib import Path
@@ -359,8 +360,36 @@ def _push_inline(node, content: str, remote_path: str) -> None:
 
 
 # ============================================================================
-# TCP TLS listener on the client (passive, for egress-direction tests)
+# Passive TCP TLS listeners
 # ============================================================================
+
+
+def _start_tcp_listeners(node, name: str) -> list:
+    """Start an accept-and-close listener on `node` on each TLS port in use."""
+    _push_inline(node, _LISTENER_SCRIPT, _LISTENER_REMOTE)
+    # 443 and 8443 cover everything the current suite needs; add more here
+    # when tests grow.
+    pids = []
+    for port in (443, 8443):
+        out = node.ssh_command(
+            f"sudo bash -c 'nohup python3 {_LISTENER_REMOTE} {port} "
+            f">/tmp/sni_listener_{port}.log 2>&1 & echo $!'",
+            timeout=10,
+        )
+        pid = out.strip().splitlines()[-1]
+        pids.append(pid)
+        logger.info(f"started TCP SNI listener on {name}:{port} pid={pid}")
+    # Give the listeners a moment to bind.
+    time.sleep(0.5)
+    return pids
+
+
+def _stop_tcp_listeners(node, pids: list) -> None:
+    for pid in pids:
+        try:
+            node.ssh_command(f"sudo kill {pid} 2>/dev/null || true")
+        except Exception:
+            pass
 
 
 @pytest.fixture(scope="package")
@@ -371,32 +400,17 @@ def tcp_sni_listener(nodes):
     of these so the kernel completes the 3WHS and the ClientHello data
     segment actually leaves the server NIC for the TC inspector to see.
     """
-    client = nodes["client"]
-    _push_inline(client, _LISTENER_SCRIPT, _LISTENER_REMOTE)
-
-    # Run a listener per port we use in tests.  443 and 8443 cover everything
-    # the current suite needs; add more here when tests grow.
-    pids = []
-    for port in (443, 8443):
-        out = client.ssh_command(
-            f"sudo bash -c 'nohup python3 {_LISTENER_REMOTE} {port} "
-            f">/tmp/sni_listener_{port}.log 2>&1 & echo $!'",
-            timeout=10,
-        )
-        pid = out.strip().splitlines()[-1]
-        pids.append((port, pid))
-        logger.info(f"started TCP SNI listener on client:{port} pid={pid}")
-
-    # Give the listeners a moment to bind.
-    time.sleep(0.5)
-
+    pids = _start_tcp_listeners(nodes["client"], "client")
     yield
+    _stop_tcp_listeners(nodes["client"], pids)
 
-    for port, pid in pids:
-        try:
-            client.ssh_command(f"sudo kill {pid} 2>/dev/null || true")
-        except Exception:
-            pass
+
+@pytest.fixture(scope="package")
+def tcp_sni_listener_ingress(nodes):
+    """`tcp_sni_listener` on the server, for the XDP ingress inspector."""
+    pids = _start_tcp_listeners(nodes["server"], "server")
+    yield
+    _stop_tcp_listeners(nodes["server"], pids)
 
 
 # ============================================================================
@@ -404,15 +418,9 @@ def tcp_sni_listener(nodes):
 # ============================================================================
 
 
-@pytest.fixture(scope="package")
-def tls_sender(nodes, scapy_installed) -> Iterator[Callable]:
-    """
-    Return a callable that runs the scapy TLS ClientHello sender on the
-    server (egress origin).  Returns the script's stdout for diagnostics.
-    """
-    server = nodes["server"]
-    _push_script(server, _TLS_SCRIPT_LOCAL, _TLS_SCRIPT_REMOTE)
-    _reserve_pinned_src_ports(server)
+def _tls_send_fn(node, name: str) -> Callable:
+    _push_script(node, _TLS_SCRIPT_LOCAL, _TLS_SCRIPT_REMOTE)
+    _reserve_pinned_src_ports(node)
 
     def _send(
         target_ip,
@@ -422,6 +430,9 @@ def tls_sender(nodes, scapy_installed) -> Iterator[Callable]:
         pad_to: int = 0,
         src_port: int = 0,
         dstopts: int = 0,
+        no_sni: bool = False,
+        split: int = 0,
+        raw: Union[str, None] = None,
     ) -> str:
         cmd = f"python3 {_TLS_SCRIPT_REMOTE} {target_ip} {target_port} {sni}"
         if dstopts:
@@ -431,11 +442,33 @@ def tls_sender(nodes, scapy_installed) -> Iterator[Callable]:
             cmd += f" --pad-to {pad_to}"
         if src_port:
             cmd += f" --src-port {src_port}"
-        out = _run_sender(server, cmd)
-        logger.info(f"tls_sni_send: {out.strip()}")
+        if no_sni:
+            cmd += " --no-sni"
+        if split:
+            cmd += f" --split {split}"
+        if raw is not None:
+            cmd += f" --raw {shlex.quote(raw)}"
+        out = _run_sender(node, cmd)
+        logger.info(f"tls_sni_send ({name}): {out.strip()}")
         return out
 
-    yield _send
+    return _send
+
+
+@pytest.fixture(scope="package")
+def tls_sender(nodes, scapy_installed) -> Iterator[Callable]:
+    """
+    Return a callable that runs the scapy TLS ClientHello sender on the
+    server (egress origin).  Returns the script's stdout for diagnostics.
+    """
+    yield _tls_send_fn(nodes["server"], "egress")
+
+
+@pytest.fixture(scope="package")
+def tls_sender_ingress(nodes, install_packages) -> Iterator[Callable]:
+    """`tls_sender` run from the client node, for the XDP ingress inspector."""
+    install_packages("client", ["python3-scapy"])
+    yield _tls_send_fn(nodes["client"], "ingress")
 
 
 @pytest.fixture(scope="package")
