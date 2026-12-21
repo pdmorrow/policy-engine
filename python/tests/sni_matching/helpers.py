@@ -22,9 +22,9 @@ def rule_packets(policy_client, rule_id: int) -> int:
     return stats.rules[0].stats.packets
 
 
-def policy_drops(policy_client, interface: str) -> int:
+def policy_drops(policy_client, interface: str, direction: str = "egress") -> int:
     return policy_client.get_stats(
-        interface, direction="egress"
+        interface, direction=direction
     ).global_stats.policy_drops
 
 

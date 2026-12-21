@@ -158,11 +158,7 @@ struct tc_pkt_meta {
   __u16 l4_off;                                       /* 2  bytes */
   __u8 sni_count;                                     /* 1  byte  — number of valid entries in sni_pending */
   __u8 sni_idx;                                       /* 1  byte  — next entry for tc_sni_inspect to check */
-  __u8 sni_seen;                                      /* 1  byte  — non-zero once match_sni_in_packet parsed a
-                                                                     ClientHello (sni_result != 0).  Gates the
-                                                                     no-match PASS verdict write so TCP SYNs
-                                                                     and other non-TLS segments don't poison
-                                                                     the cache before the real CH arrives. */
+  __u8 sni_seen;                                      /* 1  byte  — see struct pkt_meta in xdp_policy.bpf.c */
   struct sni_pending_entry sni_pending[MAX_L4_RULES]; /* 8 × 80 = 640 bytes */
   /* Flow cache tail call fields — written by TC_FLOW_CACHE_TAIL_CALL, read by tc_flow_cache_update */
   __u32 fc_verdict; /* TC return code to pass through */
@@ -925,37 +921,52 @@ static __always_inline __u32 tc_sni_no_match_action(struct __sk_buff *ctx,
   return action;
 }
 
-/* Egress mirror of xdp_sni_exhausted_action — see it for the cases. */
+/*
+ * Egress mirror of xdp_sni_exhausted_action — see it for the cases.  Egress
+ * skbs carry no Ethernet padding (the driver adds it), so ctx->len ends the L3
+ * datagram; unlike the IP length it also holds for BIG TCP.
+ */
 static __always_inline __u32 tc_sni_exhausted_action(struct __sk_buff *ctx,
                                                      struct tc_pkt_meta *meta,
                                                      __u64 *rule_id,
-                                                     __u8 *mac_dep) {
+                                                     __u8 *mac_dep,
+                                                     __u8 *cache) {
   *rule_id = 0;
   *mac_dep = meta->sni_mac_dep;
-  if (!meta->sni_seen && meta->sni_mac_mismatch)
-    return ACTION_DROP; /* SNI rules apply, SNI unknowable: fail closed */
-  if (meta->sni_matched || !meta->sni_seen)
+  *cache = 1;
+  if (meta->sni_matched)
     return ACTION_PASS;
+  if (!meta->sni_seen) {
+    if (meta->sni_mac_mismatch)
+      return ACTION_DROP;
+    void *data = (void *)(long)ctx->data;
+    const void *data_end = (void *)(long)ctx->data_end;
+    if (!tcp_has_payload(data, data_end, meta->l4_off, ctx->len)) {
+      *cache = 0;
+      return ACTION_PASS;
+    }
+  }
   return tc_sni_no_match_action(ctx, meta, rule_id, mac_dep);
 }
 
 /* Egress mirror of XDP_SNI_EXHAUSTED. */
-#define TC_SNI_EXHAUSTED(_ctx, _meta, _gs)                                    \
-  do {                                                                        \
-    __u64 _fb_rule_id = 0;                                                    \
-    __u8 _fb_mac_dep = 0;                                                     \
-    __u32 _fb_action =                                                        \
-        tc_sni_exhausted_action((_ctx), (_meta), &_fb_rule_id, &_fb_mac_dep); \
-    if ((_meta)->sni_seen)                                                    \
-      tc_sni_write_verdict((_meta), _fb_action, bpf_ktime_get_ns(),           \
-                           (_ctx)->ifindex, _fb_mac_dep);                     \
-    if (_fb_action == ACTION_DROP) {                                          \
-      update_action_stats((_gs), ACTION_DROP);                                \
-      TC_FLOW_CACHE_TAIL_CALL((_ctx), &(_meta)->flow, (_meta)->pkt_len,       \
-                              _fb_rule_id, ACTION_DROP, TC_ACT_SHOT);         \
-    }                                                                         \
-    TC_FLOW_CACHE_TAIL_CALL((_ctx), &(_meta)->flow, (_meta)->pkt_len,         \
-                            _fb_rule_id, ACTION_PASS, TC_ACT_OK);             \
+#define TC_SNI_EXHAUSTED(_ctx, _meta, _gs)                              \
+  do {                                                                  \
+    __u64 _fb_rule_id = 0;                                              \
+    __u8 _fb_mac_dep = 0;                                               \
+    __u8 _fb_cache = 0;                                                 \
+    __u32 _fb_action = tc_sni_exhausted_action(                         \
+        (_ctx), (_meta), &_fb_rule_id, &_fb_mac_dep, &_fb_cache);       \
+    if (_fb_cache)                                                      \
+      tc_sni_write_verdict((_meta), _fb_action, bpf_ktime_get_ns(),     \
+                           (_ctx)->ifindex, _fb_mac_dep);               \
+    if (_fb_action == ACTION_DROP) {                                    \
+      update_action_stats((_gs), ACTION_DROP);                          \
+      TC_FLOW_CACHE_TAIL_CALL((_ctx), &(_meta)->flow, (_meta)->pkt_len, \
+                              _fb_rule_id, ACTION_DROP, TC_ACT_SHOT);   \
+    }                                                                   \
+    TC_FLOW_CACHE_TAIL_CALL((_ctx), &(_meta)->flow, (_meta)->pkt_len,   \
+                            _fb_rule_id, ACTION_PASS, TC_ACT_OK);       \
   } while (0)
 
 /*

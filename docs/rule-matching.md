@@ -513,8 +513,14 @@ checks each pending rule's SNI pattern in turn.
 
 #### When no SNI rule matches
 
-SNI rules that don't match the ClientHello don't apply. Once the inspector has
-parsed a ClientHello and none of the queued SNI rules matched:
+SNI rules that don't match the ClientHello don't apply. An SNI rule matches
+only when the segment's ClientHello names a matching server, so the flow is
+decided as "no SNI rule matched" by its first TCP segment that carries payload
+and doesn't prove a matching SNI. That includes a ClientHello naming another
+site, a ClientHello with no SNI extension, a ClientHello split across segments
+so the SNI isn't in the segment the inspector sees (common on XDP ingress,
+which sees single frames, with ~2 KB post-quantum ClientHellos), and a first
+payload that isn't TLS at all. In that case:
 
 - if a non-SNI rule in the same entry matched (and didn't drop), the flow
   passes;
@@ -525,8 +531,12 @@ parsed a ClientHello and none of the queued SNI rules matched:
   (or default DROP) drops every other SNI. Only PASS/DROP is taken from that
   fallback rule; its LOG / INSPECT actions don't fire for the flow.
 
-The verdict is cached (`SNI_VERDICT_TTL_NS`). Segments before the ClientHello
-(SYN, ACK, …) are passed without caching, since the SNI isn't known yet.
+The verdict is cached (`SNI_VERDICT_TTL_NS`). Segments with no TCP payload
+before that (SYN, ACK, …) are passed without caching, since the SNI isn't known
+yet. Under an SNI allow-list, a client whose first data segment is lost and
+then arrives out of order, or whose SNI lands in a later segment, is dropped.
+Failing open there would let any client past the allow-list by not naming a
+site.
 
 QUIC flows are decided the same way, by the userspace inspector: the BPF
 Initial inspector computes this no-match verdict and ships it with the flow's
