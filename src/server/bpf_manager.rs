@@ -747,6 +747,9 @@ impl BpfManager {
                 open_skel.maps.flow_verdict_cache_v6,
                 "flow_verdict_cache_v6"
             );
+            // The key of the cache's MAC tags: reused with it, or tagged
+            // entries would stop matching their own flows.
+            try_reuse!(open_skel.maps.mac_tag_secret, "mac_tag_secret");
             #[cfg(feature = "suricata")]
             {
                 try_reuse!(open_skel.maps.inspect_config, "inspect_config");
@@ -842,6 +845,7 @@ impl BpfManager {
                 open_skel.maps.tc_flow_verdict_cache_v6,
                 "tc_flow_verdict_cache_v6"
             );
+            try_reuse_tc!(open_skel.maps.tc_mac_tag_secret, "tc_mac_tag_secret");
             #[cfg(feature = "suricata")]
             {
                 try_reuse_tc!(open_skel.maps.tc_inspect_config, "tc_inspect_config");
@@ -909,6 +913,7 @@ impl BpfManager {
         pin_if_needed!(skel.maps.flow_cache, "flow_cache");
         pin_if_needed!(skel.maps.flow_verdict_cache_v4, "flow_verdict_cache_v4");
         pin_if_needed!(skel.maps.flow_verdict_cache_v6, "flow_verdict_cache_v6");
+        pin_if_needed!(skel.maps.mac_tag_secret, "mac_tag_secret");
         #[cfg(feature = "suricata")]
         pin_if_needed!(skel.maps.inspect_config, "inspect_config");
         // flows_to_inspect is pinned here (XDP skeleton owns it); TC reuses
@@ -975,6 +980,7 @@ impl BpfManager {
             skel.maps.tc_flow_verdict_cache_v6,
             "tc_flow_verdict_cache_v6"
         );
+        pin_if_needed!(skel.maps.tc_mac_tag_secret, "tc_mac_tag_secret");
         #[cfg(feature = "suricata")]
         pin_if_needed!(skel.maps.tc_inspect_config, "tc_inspect_config");
         pin_if_needed!(skel.maps.tc_sni_rules, "tc_sni_rules");

@@ -122,6 +122,18 @@ struct {
   __type(value, struct flow_verdict);
 } flow_verdict_cache_v6 SEC(".maps");
 
+/*
+ * Key for the MAC tags that bind SNI/QUIC verdicts to L2 addresses (see
+ * flow_mac_tag).  Drawn by the datapath on first use; pinned with the verdict
+ * cache so the tags in it stay valid across daemon restarts.
+ */
+struct {
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, __u64);
+} mac_tag_secret SEC(".maps");
+
 #ifdef SURICATA_IPS
 /*
  * Inspect configuration (mode, mirror interface)
@@ -228,10 +240,17 @@ struct pkt_meta {
   __u32 fc_action;  /* ACTION_PASS / ACTION_DROP / etc. */
   __u64 fc_rule_id; /* matched rule id (or 0) */
   /* SNI no-match fallback inputs — see XDP_SNI_EXHAUSTED */
-  __u64 sni_l4_rule_id; /* non-SNI rule that matched (and passed) in the same
-                           dst entry, or 0 — set by xdp_fill_sni_meta */
-  __u8 sni_matched;     /* non-zero once a queued SNI rule matched */
-  __u8 _sni_pad[7];
+  __u64 sni_l4_rule_id;  /* non-SNI rule that matched (and passed) in the same
+                            dst entry, or 0 — set by xdp_fill_sni_meta */
+  __u8 sni_matched;      /* non-zero once a queued SNI rule matched */
+  __u8 sni_mac_dep;      /* a MAC rule took part in queueing the SNI rules, so
+                            the flow's verdict is MAC-bound (flow_mac_tag) */
+  __u8 sni_mac_mismatch; /* the flow has a verdict bound to other MACs: decide
+                            this packet only, cache nothing, and fail closed
+                            without a ClientHello (see FV_MAC_MISMATCH) */
+  __u8 _sni_pad[5];
+  struct pkt_macs macs; /* the frame's L2 addresses */
+  __u8 _mac_pad[4];
 };
 
 struct {
@@ -500,14 +519,23 @@ static __noinline int xdp_flow_under_inspection(const struct flow_key *flow);
  *
  * BPF_ANY so a DROP from a later rule in the chain overwrites an earlier
  * PASS seeded by an exhausted no-match probe on the same flow.
+ *
+ * mac_dep: a MAC rule took part in the verdict, so it is bound to the frame's
+ * MACs (flow_mac_tag).  Nothing is written for a packet whose flow already has
+ * a verdict bound to other MACs (sni_mac_mismatch): that would let one host's
+ * frames replace the verdict another host's flow rides on.
  */
-static __always_inline void
-xdp_sni_write_verdict(const struct flow_key *flow, __u32 action, __u64 now_ns,
-                      __u32 ifindex) {
+static __always_inline void xdp_sni_write_verdict(const struct pkt_meta *meta,
+                                                  __u32 action, __u64 now_ns,
+                                                  __u32 ifindex, __u8 mac_dep) {
+  if (meta->sni_mac_mismatch)
+    return;
   struct flow_verdict v = {};
   v.action = action;
   v.expires_ns = now_ns + SNI_VERDICT_TTL_NS;
-  xdp_verdict_update(flow, ifindex, &v, BPF_ANY);
+  if (mac_dep)
+    v.mac_tag = flow_mac_tag(&mac_tag_secret, meta->macs.src, meta->macs.dst);
+  xdp_verdict_update(&meta->flow, ifindex, &v, BPF_ANY);
 }
 
 /*
@@ -552,28 +580,23 @@ xdp_policy_write_verdict(const struct flow_key *flow, __u32 action,
  *
  * Used by xdp_sni_inspect (TCP) and by xdp_quic_initial_inspect, which hands
  * it to userspace to apply once the QUIC ClientHello is decrypted.
+ * *mac_dep is set if a MAC rule took part (see xdp_sni_write_verdict).
  */
 static __always_inline __u32 xdp_sni_no_match_action(struct xdp_md *ctx,
                                                      struct pkt_meta *meta,
-                                                     __u64 *rule_id) {
+                                                     __u64 *rule_id,
+                                                     __u8 *mac_dep) {
   *rule_id = 0;
+  *mac_dep = meta->sni_mac_dep;
   if (meta->sni_l4_rule_id) {
     *rule_id = meta->sni_l4_rule_id;
     return ACTION_PASS;
   }
-  struct pkt_macs macs = {};
-  void *data = (void *)(long)ctx->data;
-  const void *data_end = (void *)(long)ctx->data_end;
-  /* Hide data's provenance: inlined into the QUIC program, clang would drop
-   * the check below as implied by the caller's variable-offset QUIC header
-   * check, which the verifier cannot relate to a constant offset. */
-  __asm__ volatile("" : "+r"(data));
-  struct ethhdr *eth = data;
-  if ((void *)(eth + 1) <= data_end) {
-    __builtin_memcpy(macs.src, eth->h_source, sizeof(macs.src));
-    __builtin_memcpy(macs.dst, eth->h_dest, sizeof(macs.dst));
-  }
-  return xdp_sni_fallback(&meta->flow, ctx->ingress_ifindex, &macs, rule_id);
+  __u8 fb_dep = 0;
+  __u32 action = xdp_sni_fallback(&meta->flow, ctx->ingress_ifindex,
+                                  &meta->macs, rule_id, &fb_dep);
+  *mac_dep |= fb_dep;
+  return action;
 }
 
 /*
@@ -588,11 +611,15 @@ static __always_inline __u32 xdp_sni_no_match_action(struct xdp_md *ctx,
  */
 static __always_inline __u32 xdp_sni_exhausted_action(struct xdp_md *ctx,
                                                       struct pkt_meta *meta,
-                                                      __u64 *rule_id) {
+                                                      __u64 *rule_id,
+                                                      __u8 *mac_dep) {
   *rule_id = 0;
+  *mac_dep = meta->sni_mac_dep;
+  if (!meta->sni_seen && meta->sni_mac_mismatch)
+    return ACTION_DROP; /* SNI rules apply, SNI unknowable: fail closed */
   if (meta->sni_matched || !meta->sni_seen)
     return ACTION_PASS;
-  return xdp_sni_no_match_action(ctx, meta, rule_id);
+  return xdp_sni_no_match_action(ctx, meta, rule_id, mac_dep);
 }
 
 /*
@@ -604,10 +631,12 @@ static __always_inline __u32 xdp_sni_exhausted_action(struct xdp_md *ctx,
 #define XDP_SNI_EXHAUSTED(_ctx, _meta, _gs)                                     \
   do {                                                                          \
     __u64 _fb_rule_id = 0;                                                      \
-    __u32 _fb_action = xdp_sni_exhausted_action((_ctx), (_meta), &_fb_rule_id); \
+    __u8 _fb_mac_dep = 0;                                                       \
+    __u32 _fb_action =                                                          \
+        xdp_sni_exhausted_action((_ctx), (_meta), &_fb_rule_id, &_fb_mac_dep);  \
     if ((_meta)->sni_seen)                                                      \
-      xdp_sni_write_verdict(&(_meta)->flow, _fb_action, bpf_ktime_get_ns(),     \
-                            (_ctx)->ingress_ifindex);                           \
+      xdp_sni_write_verdict((_meta), _fb_action, bpf_ktime_get_ns(),            \
+                            (_ctx)->ingress_ifindex, _fb_mac_dep);              \
     if (_fb_action == ACTION_DROP) {                                            \
       update_action_stats((_gs), ACTION_DROP);                                  \
       FLOW_CACHE_TAIL_CALL((_ctx), &(_meta)->flow, (_meta)->pkt_len,            \
@@ -762,8 +791,8 @@ int xdp_sni_inspect(struct xdp_md *ctx) {
     update_action_stats(gs, final_action);
 
     if (final_verdict == XDP_DROP) {
-      xdp_sni_write_verdict(&meta->flow, ACTION_DROP, sni_now,
-                            ctx->ingress_ifindex);
+      xdp_sni_write_verdict(meta, ACTION_DROP, sni_now, ctx->ingress_ifindex,
+                            meta->sni_mac_dep);
       FLOW_CACHE_TAIL_CALL(ctx, &meta->flow, meta->pkt_len, rule_id, ACTION_DROP, XDP_DROP);
     }
     goto next_rule;
@@ -805,6 +834,16 @@ int xdp_quic_initial_inspect(struct xdp_md *ctx) {
   struct pkt_meta *meta = bpf_map_lookup_elem(&pkt_scratch, &zero);
   if (!meta)
     return XDP_PASS;
+
+  /* The flow has a verdict bound to other MACs, and SNI rules apply to this
+   * one: its SNI cannot be learned (userspace must not replace the verdict
+   * either), so fail closed — see FV_MAC_MISMATCH. */
+  if (meta->sni_mac_mismatch) {
+    __u32 dk = ctx->ingress_ifindex % MAX_INTERFACES;
+    update_action_stats(bpf_map_lookup_elem(&global_stats, &dk), ACTION_DROP);
+    FLOW_CACHE_TAIL_CALL(ctx, &meta->flow, meta->pkt_len, 0, ACTION_DROP,
+                         XDP_DROP);
+  }
 
   void *data = (void *)(long)ctx->data;
   const void *data_end = (void *)(long)ctx->data_end;
@@ -860,7 +899,11 @@ int xdp_quic_initial_inspect(struct xdp_md *ctx) {
    * with a ringbuf reference held.  Costs one fallback lookup per QUIC Initial
    * (a handshake's first few packets), not per flow packet. */
   __u64 fb_rule_id = 0;
-  __u32 fb_action = xdp_sni_no_match_action(ctx, meta, &fb_rule_id);
+  __u8 fb_mac_dep = 0;
+  __u32 fb_action = xdp_sni_no_match_action(ctx, meta, &fb_rule_id, &fb_mac_dep);
+  __u32 mac_tag = fb_mac_dep ? flow_mac_tag(&mac_tag_secret, meta->macs.src,
+                                            meta->macs.dst)
+                             : 0;
 
   /* Reserve a ringbuf event.  If ringbuf is full we just pass — losing one
    * Initial is fine since QUIC will retransmit. */
@@ -881,6 +924,7 @@ int xdp_quic_initial_inspect(struct xdp_md *ctx) {
     /* The SNI rules userspace may match, in priority order (see struct
      * quic_inspect_event).  Unused tail entries are stale but ignored. */
     __builtin_memcpy(evt->cands, meta->sni_pending, sizeof(evt->cands));
+    evt->mac_tag = mac_tag;
 
     /* DCID lives at payload[6..6+dcid_len] in the captured payload below.
      * Copying it here would require per-iteration packet bounds checks the
@@ -939,11 +983,22 @@ pass_through:
  * On a hit, *rule_id_out is set to the verdict's originating rule_id (0 for
  * default / SNI / IPS verdicts) so the caller can attribute the packet in the
  * flow cache tail call; untouched on a miss.
+ *
+ * FV_MAC_MISMATCH: a live verdict bound to other MACs (see flow_mac_tag) —
+ * also a miss, but one the caller must not replace.
  */
+/* Is `tag` not the frame's MAC tag?  __noinline so the hash's locals live in
+ * this frame, not xdp_policy_main's (512-byte combined stack limit). */
+static __noinline int xdp_mac_tag_mismatch(__u32 tag, const __u8 *src_mac,
+                                           const __u8 *dst_mac) {
+  return tag != flow_mac_tag(&mac_tag_secret, src_mac, dst_mac);
+}
+
 static __always_inline int
 check_flow_verdict_cache(struct global_stats *stats,
                          const struct flow_key *flow, __u32 ifindex,
-                         __u32 pkt_len, __u64 *rule_id_out) {
+                         __u32 pkt_len, __u64 *rule_id_out,
+                         const __u8 *src_mac, const __u8 *dst_mac) {
   struct flow_verdict *fv = xdp_verdict_lookup(flow, ifindex);
   if (!fv)
     return -1;
@@ -955,6 +1010,10 @@ check_flow_verdict_cache(struct global_stats *stats,
    * expiring.  It used to be read unconditionally, above this branch. */
   if (fv->expires_ns != 0 && bpf_ktime_get_ns() >= fv->expires_ns)
     return -1;
+
+  /* Only SNI / QUIC verdicts a MAC rule took part in carry a tag. */
+  if (fv->mac_tag && xdp_mac_tag_mismatch(fv->mac_tag, src_mac, dst_mac))
+    return FV_MAC_MISMATCH;
 
   /* last_seen_ns wants a timestamp, not a stopwatch: its only readers are
    * verdict_harvest.rs (a 30-second sweep, 500 ms rate-limited reads) and flow
@@ -1016,6 +1075,8 @@ check_flow_verdict_cache(struct global_stats *stats,
  *
  * Returns the immediate verdict: XDP_DROP if a non-SNI rule dropped, else
  * XDP_PASS (the caller still consults meta->sni_count for the SNI tail call).
+ * A rule whose say depends on per-packet state (rule_per_packet) clears
+ * *cacheable; one whose MAC criteria were checked sets meta->sni_mac_dep.
  */
 static __always_inline __u32
 xdp_apply_l4_rules(struct xdp_md *ctx, struct global_stats *stats,
@@ -1037,6 +1098,8 @@ xdp_apply_l4_rules(struct xdp_md *ctx, struct global_stats *stats,
       int quic_ok = match_quic_version(flow_key->flags, rule->quic_version);
       if (rule_per_packet(l4_ok, quic_ok, rule->mac_match_flags))
         *cacheable = 0;
+      if (l4_ok && quic_ok && rule->mac_match_flags && meta)
+        meta->sni_mac_dep = 1; /* RULE_MAC_BOUND */
       if (l4_ok && quic_ok &&
           check_mac_rule_xdp(pkt_src_mac, pkt_dst_mac, rule->mac_match_flags,
                              rule->rule_id)) {
@@ -1083,7 +1146,8 @@ xdp_apply_l4_rules(struct xdp_md *ctx, struct global_stats *stats,
 static __always_inline void
 xdp_fill_sni_meta(struct pkt_meta *meta, const struct flow_key *flow_key,
                   __u32 pkt_len, int l4_off, int l3_off, __u16 eth_proto,
-                  __u64 l4_rule_id) {
+                  __u64 l4_rule_id, const struct pkt_macs *macs,
+                  __u8 mac_mismatch) {
   __builtin_memcpy(&meta->flow, flow_key, sizeof(*flow_key));
   meta->pkt_len = pkt_len;
   meta->l4_off = (__u16)l4_off;
@@ -1093,6 +1157,8 @@ xdp_fill_sni_meta(struct pkt_meta *meta, const struct flow_key *flow_key,
   meta->eth_proto = eth_proto;
   meta->sni_l4_rule_id = l4_rule_id;
   meta->sni_matched = 0;
+  meta->macs = *macs;
+  meta->sni_mac_mismatch = mac_mismatch;
 }
 
 SEC("xdp")
@@ -1207,8 +1273,9 @@ int xdp_policy_main(struct xdp_md *ctx) {
    * DROP verdicts), the QUIC SNI inspector, and any future flow-verdict
    * source.  A hit short-circuits the policy lookup at XDP line rate. */
   __u64 fv_rule_id = 0;
-  int cached_verdict = check_flow_verdict_cache(
-      stats, &flow_key, ctx->ingress_ifindex, pkt_len, &fv_rule_id);
+  int cached_verdict =
+      check_flow_verdict_cache(stats, &flow_key, ctx->ingress_ifindex, pkt_len,
+                               &fv_rule_id, pkt_src_mac, pkt_dst_mac);
   /* A hit must still exit through FLOW_CACHE_TAIL_CALL: returning the verdict
    * directly here would skip per-flow IPFIX accounting AND the FIB-forwarding
    * chain for every post-first packet of a flow (xdp_flow_cache_update chains
@@ -1218,6 +1285,8 @@ int xdp_policy_main(struct xdp_md *ctx) {
     FLOW_CACHE_TAIL_CALL(ctx, &flow_key, pkt_len, fv_rule_id,
                          cached_verdict == XDP_DROP ? ACTION_DROP : ACTION_PASS,
                          cached_verdict);
+  /* A verdict bound to other MACs: decide this packet, but leave the entry. */
+  __u8 mac_mismatch = cached_verdict == FV_MAC_MISMATCH;
 
   /* Everything from here down is the verdict-cache miss path, and all of it
    * needs a timestamp: rule last_seen/log rate limiting, INSPECT TTLs, and the
@@ -1253,12 +1322,14 @@ int xdp_policy_main(struct xdp_md *ctx) {
     if (!meta)
       return XDP_PASS;
     meta->sni_count = 0;
+    /* xdp_apply_l4_rules may set it too */
+    meta->sni_mac_dep = (per_packet & RULE_MAC_BOUND) != 0;
 
     /* Cleared by xdp_apply_l4_rules if any matched rule carries a LOG / INSPECT
      * / TAIL_CALL action, or whose
      * match depends on per-packet state (rule_per_packet); gates the policy
      * verdict seed below. */
-    __u8 cacheable = !per_packet;
+    __u8 cacheable = !per_packet && !mac_mismatch;
     __u32 final_verdict = xdp_apply_l4_rules(
         ctx, stats, policy, &flow_key, now_ns, pkt_len, pkt_src_mac,
         pkt_dst_mac, meta, &fc_rule_id, &cacheable);
@@ -1277,7 +1348,7 @@ int xdp_policy_main(struct xdp_md *ctx) {
        * (set by the rule loop above); the rest is written here on the cold
        * SNI path only. */
       xdp_fill_sni_meta(meta, &flow_key, pkt_len, l4_off, l3_off, eth_proto,
-                        fc_rule_id);
+                        fc_rule_id, &macs, mac_mismatch);
       if (flow_key.protocol == PROTO_UDP)
         bpf_tail_call(ctx, &xdp_dispatcher, XDP_DISPATCHER_QUIC_SLOT);
       else
@@ -1306,8 +1377,8 @@ int xdp_policy_main(struct xdp_md *ctx) {
     /* Seed the default verdict (rule_id 0) so unmatched flows also skip the LPM
      * walk on subsequent packets.  Flushed on any rule change.  Not when the
      * walk fell through a rule on MAC / QUIC version: another packet on this
-     * 5-tuple may match it. */
-    if (!per_packet)
+     * 5-tuple may match it, or leave a verdict bound to other MACs. */
+    if (!per_packet && !mac_mismatch)
       xdp_policy_write_verdict(&flow_key,
                                action == ACTION_DROP ? ACTION_DROP : ACTION_PASS,
                                0, now_ns, ctx->ingress_ifindex);

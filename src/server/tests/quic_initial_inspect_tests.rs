@@ -52,9 +52,9 @@ fn quic_inspect_event_size_matches_bpf_layout() {
     //   timestamp_ns(8) + ifindex(4) + version(4) + flow(40) + pkt_len(4)
     //   + payload_off(2) + payload_len(2) + dcid_len(1) + cand_count(1)
     //   + _pad(2) + fallback_action(4) + dcid(20) + payload(1280)
-    //   + fallback_rule_id(8) + cands(8 × 80) = 2020 bytes
+    //   + fallback_rule_id(8) + cands(8 × 80) + mac_tag(4) = 2024 bytes
     assert_eq!(std::mem::size_of::<SniPendingEntry>(), 80);
-    assert_eq!(std::mem::size_of::<QuicInspectEvent>(), 2020);
+    assert_eq!(std::mem::size_of::<QuicInspectEvent>(), 2024);
 }
 
 #[test]
@@ -99,6 +99,8 @@ fn quic_inspect_event_decodes_from_raw_bytes() {
     buf[1476..1480].copy_from_slice(&(PolicyAction::Log as u32).to_ne_bytes());
     buf[1484..1492].copy_from_slice(&7_000u64.to_ne_bytes());
     buf[1492..1496].copy_from_slice(&(PolicyAction::Drop as u32).to_ne_bytes());
+    // mac_tag @ 2020
+    buf[2020..2024].copy_from_slice(&0xfeed_f00du32.to_ne_bytes());
 
     let ev: QuicInspectEvent = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const _) };
 
@@ -140,6 +142,8 @@ fn quic_inspect_event_decodes_from_raw_bytes() {
     assert_eq!(a10, PolicyAction::Log as u32);
     assert_eq!(p10, 7_000);
     assert_eq!(a11, PolicyAction::Drop as u32);
+    let mac_tag = ev.mac_tag;
+    assert_eq!(mac_tag, 0xfeed_f00d);
 }
 
 #[test]
@@ -174,7 +178,7 @@ fn verdict_seed_path_reaches_bpf_adaptor() {
 
     let verdict = FlowVerdict {
         action: PolicyAction::Pass as u32,
-        _pad: 0,
+        mac_tag: 0,
         timestamp_ns: 100,
         expires_ns: 100 + 600_000_000_000, // 10 min — matches QUIC_VERDICT_TTL_NS
         packets: 0,

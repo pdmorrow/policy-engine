@@ -83,6 +83,9 @@ pub struct QuicInspectEvent {
     pub fallback_rule_id: u64,
     /// The flow's SNI rules, in priority order
     pub cands: [SniPendingEntry; MAX_L4_RULES],
+    /// `FlowVerdict::mac_tag` for the flow's verdict: non-zero when a MAC rule
+    /// took part in deciding it, so it holds only for this frame's MACs
+    pub mac_tag: u32,
 }
 
 unsafe impl Send for QuicInspectEvent {}
@@ -277,6 +280,8 @@ struct QuicInspectSample {
     /// Verdict when the SNI matches none of `candidates`, and its rule id.
     fallback_action: u32,
     fallback_rule_id: u64,
+    /// Written into the verdict as-is (see `QuicInspectEvent::mac_tag`).
+    mac_tag: u32,
 }
 
 /// Compute the offset from CLOCK_MONOTONIC (used by bpf_ktime_get_ns) to
@@ -505,6 +510,7 @@ fn forward_quic_inspect_sample(
         candidates,
         fallback_action: ev.fallback_action,
         fallback_rule_id: ev.fallback_rule_id,
+        mac_tag: ev.mac_tag,
     };
     if quic_tx.send(sample).is_err() {
         warn!(
@@ -713,7 +719,7 @@ async fn process_quic_sample(
     let now_ns = monotonic_now_ns();
     let verdict = FlowVerdict {
         action,
-        _pad: 0,
+        mac_tag: sample.mac_tag,
         timestamp_ns: now_ns,
         expires_ns: now_ns + QUIC_VERDICT_TTL_NS,
         packets: 0,
@@ -1495,6 +1501,7 @@ mod tests {
             candidates,
             fallback_action: fallback_action as u32,
             fallback_rule_id,
+            mac_tag: 0,
         }
     }
 
@@ -1597,6 +1604,25 @@ mod tests {
             PolicyAction::Pass,
             0,
         );
+        run(mock, sample).await;
+    }
+
+    /// A verdict a MAC rule took part in stays bound to the frame's MACs: the
+    /// event's tag is written into it unchanged.
+    #[tokio::test]
+    async fn quic_verdict_carries_mac_tag() {
+        let mut mock = MockBpfOperations::new();
+        expect_sni_rules(&mut mock, &[(10, "allowed.example")]);
+        mock.expect_update_flow_verdict()
+            .withf(|_, v, _| v.action == PolicyAction::Drop as u32 && v.mac_tag == 0xabcd_1234)
+            .times(1)
+            .returning(|_, _, _| Ok(()));
+        let mut sample = example_com_sample(
+            vec![candidate(10, PolicyAction::Pass)],
+            PolicyAction::Drop,
+            20,
+        );
+        sample.mac_tag = 0xabcd_1234;
         run(mock, sample).await;
     }
 

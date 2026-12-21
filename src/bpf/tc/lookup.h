@@ -26,7 +26,8 @@
  * The MAC sidecar lookup is skipped for (the usual) rules without MAC
  * criteria.
  *
- * Returns RULE_MATCHES and/or RULE_PER_PACKET (see rule_per_packet).
+ * Returns RULE_MATCHES, RULE_PER_PACKET (see rule_per_packet) and/or
+ * RULE_MAC_BOUND.
  */
 __noinline int tc_lookup_rule_matches(const struct flow_key *key,
                                       const struct l4_rule *rule,
@@ -40,6 +41,8 @@ __noinline int tc_lookup_rule_matches(const struct flow_key *key,
     return 0;
   int quic_ok = match_quic_version(key->flags, rule->quic_version);
   int ret = rule_per_packet(1, quic_ok, rule->mac_match_flags) ? RULE_PER_PACKET : 0;
+  if (quic_ok && rule->mac_match_flags)
+    ret |= RULE_MAC_BOUND;
   if (quic_ok && (!rule->mac_match_flags ||
                   check_mac_rule_tc(macs->src, macs->dst, rule->mac_match_flags, rule->rule_id)))
     ret |= RULE_MATCHES;
@@ -52,8 +55,9 @@ __noinline int tc_lookup_rule_matches(const struct flow_key *key,
  * MAC (SNI rules are candidates), or NULL for the default action; the caller
  * scans all rules[] to handle non-SNI rules immediately and queue SNI rules.
  *
- * *per_packet is set if any rule the walk checked depends on per-packet state
- * (rule_per_packet), e.g. a more specific entry it fell through because a
+ * *per_packet gets RULE_PER_PACKET if any rule the walk checked depends on
+ * per-packet state (rule_per_packet), plus RULE_MAC_BOUND if that included a
+ * MAC check, e.g. a more specific entry it fell through because a
  * rule there failed on MAC or QUIC version.  The result, the default action
  * included, must then not be cached.  The walk stops at the returned entry's
  * first matching rule, so the caller checks the rest of that entry itself.
@@ -100,7 +104,7 @@ tc_lookup_policy_v2(const struct flow_key *key, __u32 ifindex,
             }
           }
           if (any_match) {
-            *per_packet = (pp & RULE_PER_PACKET) != 0;
+            *per_packet = pp & (RULE_PER_PACKET | RULE_MAC_BOUND);
             return dv;
           }
 
@@ -154,7 +158,7 @@ tc_lookup_policy_v2(const struct flow_key *key, __u32 ifindex,
             }
           }
           if (any_match) {
-            *per_packet = (pp & RULE_PER_PACKET) != 0;
+            *per_packet = pp & (RULE_PER_PACKET | RULE_MAC_BOUND);
             return dv;
           }
 
@@ -170,7 +174,7 @@ tc_lookup_policy_v2(const struct flow_key *key, __u32 ifindex,
     }
   }
 
-  *per_packet = (pp & RULE_PER_PACKET) != 0;
+  *per_packet = pp & (RULE_PER_PACKET | RULE_MAC_BOUND);
   return NULL;
 }
 
@@ -195,7 +199,9 @@ static __always_inline int tc_rule_drops(const struct l4_rule *rule) {
  * so the flow gets whatever the policy says with them excluded: the most
  * specific entry with a matching non-SNI rule (DROP if any such rule there
  * drops, else PASS), or the interface default action if there is none.
- * *rule_id_out is the deciding rule (0 for the default action).
+ * *rule_id_out is the deciding rule (0 for the default action).  *mac_bound_out
+ * is set if a MAC rule took part in the decision (RULE_MAC_BOUND), so a cached
+ * verdict must be bound to the frame's MACs (see flow_mac_tag).
  *
  * Called from the SNI inspection tail call, once per flow (the result is
  * cached).  Only PASS/DROP are derived: LOG / INSPECT / TAIL_CALL actions on
@@ -206,13 +212,15 @@ static __always_inline int tc_rule_drops(const struct l4_rule *rule) {
  */
 __noinline __u32 tc_sni_fallback(const struct flow_key *key, __u32 ifindex,
                                  const struct pkt_macs *macs,
-                                 __u64 *rule_id_out) {
-  if (!key || !macs || !rule_id_out)
+                                 __u64 *rule_id_out,
+                                 __u8 *mac_bound_out) {
+  if (!key || !macs || !rule_id_out || !mac_bound_out)
     return ACTION_PASS;
   *rule_id_out = 0;
 
-  __u8 per_packet;
+  __u8 per_packet = 0;
   struct dst_lpm_value *dv = tc_lookup_policy_v2(key, ifindex, macs, 1, &per_packet);
+  *mac_bound_out = (per_packet & RULE_MAC_BOUND) != 0;
   if (!dv)
     return default_action_lookup(&tc_default_action, ifindex) == ACTION_DROP
                ? ACTION_DROP
@@ -224,8 +232,12 @@ __noinline __u32 tc_sni_fallback(const struct flow_key *key, __u32 ifindex,
   __u32 action = ACTION_PASS;
   __u64 rule_id = 0;
   for (int r = 0; r < MAX_L4_RULES; r++) {
-    if (action != ACTION_DROP && (__u8)r < cnt &&
-        (tc_lookup_rule_matches(key, &dv->rules[r], macs, 1) & RULE_MATCHES)) {
+    int m = 0;
+    if (action != ACTION_DROP && (__u8)r < cnt)
+      m = tc_lookup_rule_matches(key, &dv->rules[r], macs, 1);
+    if (m & RULE_MAC_BOUND)
+      *mac_bound_out = 1;
+    if (m & RULE_MATCHES) {
       if (!rule_id)
         rule_id = dv->rules[r].rule_id;
       if (tc_rule_drops(&dv->rules[r])) {
