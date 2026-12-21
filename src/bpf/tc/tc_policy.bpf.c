@@ -218,13 +218,13 @@ static __noinline __u8 check_mac_rule_tc(const __u8 *pkt_src,
 
 /*
  * Per-interface default action when no rule matches (configurable from
- * userspace).  ARRAY (JIT-inlined lookup) indexed by egress ifindex %
- * MAX_INTERFACES with an embedded owner ifindex — see default_action_lookup
- * in policy_common.h.  Unowned slot → ACTION_PASS.
+ * userspace).  HASH keyed by raw egress ifindex — see default_action_lookup
+ * in policy_common.h for why this is not an ifindex-modulo ARRAY.  Missing
+ * entry → ACTION_PASS.
  */
 struct {
-  __uint(type, BPF_MAP_TYPE_ARRAY);
-  __uint(max_entries, MAX_INTERFACES);
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, MAX_DEFAULT_ACTION_IFACES);
   __type(key, __u32);
   __type(value, struct default_action_entry);
 } tc_default_action SEC(".maps");

@@ -243,13 +243,13 @@ struct {
 
 /*
  * Per-interface default action when no rule matches (configurable from
- * userspace).  ARRAY (JIT-inlined lookup) indexed by ingress ifindex %
- * MAX_INTERFACES; the entry's ifindex field guards against slot aliasing —
- * see default_action_lookup in policy_common.h.  Unowned slot → ACTION_PASS.
+ * userspace).  HASH keyed by raw ingress ifindex — see default_action_lookup
+ * in policy_common.h for why this is not an ifindex-modulo ARRAY.  Missing
+ * entry → ACTION_PASS.
  */
 struct {
-  __uint(type, BPF_MAP_TYPE_ARRAY);
-  __uint(max_entries, MAX_INTERFACES);
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, MAX_DEFAULT_ACTION_IFACES);
   __type(key, __u32);
   __type(value, struct default_action_entry);
 } default_action SEC(".maps");

@@ -2552,61 +2552,51 @@ impl BpfManager {
         direction: Direction,
         ifindex: u32,
     ) -> Result<()> {
-        // ARRAY map: slot = ifindex % MAX_INTERFACES; the entry records its
-        // owner ifindex so the BPF side ignores aliased slots (fail-safe).
-        let key = (ifindex % MAX_INTERFACES).to_ne_bytes();
+        // HASH map keyed by the raw ifindex: no slot sharing, so one
+        // interface's default can never displace another's.  PASS is stored as
+        // "no entry" (what the BPF lookup falls back to), so the map only holds
+        // DROP defaults and entries for vanished interfaces don't pile up.  A
+        // full map fails the update (E2BIG) rather than evicting anything.
+        let key = ifindex.to_ne_bytes();
         let entry = crate::types::DefaultActionEntry {
             action: action as u32,
             ifindex,
         };
-
-        // Warn when this write silently disables an aliased sibling's default
-        // action (mirrors the slot-collision guard in set_fib_config).
-        let warn_on_collision = |bytes: Option<Vec<u8>>| {
-            if let Some(b) = bytes {
-                let mut cur = crate::types::DefaultActionEntry::default();
-                if plain::copy_from_bytes(&mut cur, &b).is_ok()
-                    && cur.ifindex != 0
-                    && cur.ifindex != ifindex
-                {
-                    warn!(
-                        "default_action slot collision: ifindex {} overwrites default action \
-                         owned by ifindex {} (both map to slot {}); the loser falls back to PASS",
-                        ifindex,
-                        cur.ifindex,
-                        ifindex % MAX_INTERFACES
-                    );
-                }
+        let write = |map: &dyn MapCore| -> Result<()> {
+            if action == PolicyAction::Pass {
+                return match map.delete(&key) {
+                    Err(e) if e.kind() != libbpf_rs::ErrorKind::NotFound => {
+                        Err(e).with_context(|| {
+                            format!(
+                                "failed to clear {:?} default action for ifindex {}",
+                                direction, ifindex
+                            )
+                        })
+                    }
+                    _ => Ok(()),
+                };
             }
+            map.update(&key, entry.as_bytes(), MapFlags::ANY)
+                .with_context(|| {
+                    format!(
+                        "failed to set {:?} default action for ifindex {} (map holds at \
+                         most {} DROP defaults)",
+                        direction,
+                        ifindex,
+                        crate::types::MAX_DEFAULT_ACTION_IFACES
+                    )
+                })
         };
 
         match direction {
             Direction::Ingress => {
-                if let Some(skel) = &mut self.xdp_skel {
-                    warn_on_collision(
-                        skel.maps
-                            .default_action
-                            .lookup(&key, MapFlags::ANY)
-                            .ok()
-                            .flatten(),
-                    );
-                    skel.maps
-                        .default_action
-                        .update(&key, entry.as_bytes(), MapFlags::ANY)?;
+                if let Some(skel) = &self.xdp_skel {
+                    write(&skel.maps.default_action)?;
                 }
             }
             Direction::Egress => {
-                if let Some(skel) = &mut self.tc_skel {
-                    warn_on_collision(
-                        skel.maps
-                            .tc_default_action
-                            .lookup(&key, MapFlags::ANY)
-                            .ok()
-                            .flatten(),
-                    );
-                    skel.maps
-                        .tc_default_action
-                        .update(&key, entry.as_bytes(), MapFlags::ANY)?;
+                if let Some(skel) = &self.tc_skel {
+                    write(&skel.maps.tc_default_action)?;
                 }
             }
         }
@@ -2618,12 +2608,13 @@ impl BpfManager {
         Ok(())
     }
 
+    /// The data-plane view: None = no entry = PASS (see set_default_action).
     pub fn get_default_action(
         &self,
         direction: Direction,
         ifindex: u32,
     ) -> Result<Option<PolicyAction>> {
-        let key = (ifindex % MAX_INTERFACES).to_ne_bytes();
+        let key = ifindex.to_ne_bytes();
         let bytes = match direction {
             Direction::Ingress => self.xdp_skel.as_ref().and_then(|s| {
                 s.maps
@@ -2646,8 +2637,8 @@ impl BpfManager {
                 let mut entry = crate::types::DefaultActionEntry::default();
                 plain::copy_from_bytes(&mut entry, &b)
                     .map_err(|e| anyhow!("Failed to parse default action entry: {:?}", e))?;
-                // A slot owned by a different (aliased) or no interface means
-                // no default action is configured for this ifindex.
+                // Defensive: the value repeats its key; a mismatch means no
+                // default action is configured for this ifindex.
                 if entry.ifindex != ifindex {
                     return Ok(None);
                 }
