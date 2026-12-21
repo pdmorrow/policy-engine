@@ -18,16 +18,21 @@ side is unmanaged (typically nothing listens on 443), so RST/timeout on
 close is expected and ignored.
 
 Usage:
-    tls_sni_send.py <server_ip> <server_port> <sni> [--pad-to N]
+    tls_sni_send.py <server_ip> <server_port> <sni> [--pad-to N] [--dstopts N]
 
 `--pad-to N` adds a TLS Padding extension so the assembled record reaches
 at least N bytes.  Used to drive ClientHellos past `SNI_PULL_MAX` so the
 test exercises `bpf_skb_pull_data` on the TC egress path.
 
+`--dstopts N` (IPv6 only, needs CAP_NET_RAW) puts an N-byte Destination
+Options header on every segment of the connection, pushing the TCP header N
+bytes deeper into the packet.
+
 Exits 0 on send success, 1 on any failure.
 """
 
 import argparse
+import ipaddress
 import socket
 import sys
 
@@ -93,6 +98,32 @@ def _build_clienthello(sni: str, pad_to: int) -> bytes:
     return wire
 
 
+# Experimental option type (RFC 4727); its top bits 00 tell receivers to skip
+# it.  Used to fill the header instead of PadN because Linux drops a packet
+# with more than 7 consecutive bytes of padding.
+_OPT_EXPERIMENTAL = 0x1E
+
+
+def _dstopts_header(length: int) -> bytes:
+    """An IPv6 Destination Options header of `length` bytes.
+
+    The Next Header byte is left 0: the kernel fills it in.
+    """
+    if length % 8 or not 8 <= length <= 2048:
+        raise ValueError(f"dstopts length {length} not a multiple of 8 in 8..2048")
+    body = b""
+    remaining = length - 2
+    while remaining > 7:
+        data_len = min(255, remaining - 2)
+        body += bytes([_OPT_EXPERIMENTAL, data_len]) + b"\x00" * data_len
+        remaining -= data_len + 2
+    if remaining == 1:
+        body += b"\x00"  # Pad1
+    elif remaining:
+        body += bytes([1, remaining - 2]) + b"\x00" * (remaining - 2)  # PadN
+    return bytes([0, length // 8 - 1]) + body
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server_ip")
@@ -111,7 +142,18 @@ def main() -> int:
         help="Bind the source port (0 = ephemeral). Used to drive distinct "
         "5-tuples for verdict-cache tests.",
     )
+    parser.add_argument(
+        "--dstopts",
+        type=int,
+        default=0,
+        help="IPv6 only: add an N-byte Destination Options header to every "
+        "segment (needs CAP_NET_RAW).",
+    )
     args = parser.parse_args()
+    v6 = ipaddress.ip_address(args.server_ip).version == 6
+    if args.dstopts and not v6:
+        print("--dstopts needs an IPv6 server_ip", file=sys.stderr)
+        return 1
 
     try:
         wire = _build_clienthello(args.sni, args.pad_to)
@@ -119,9 +161,15 @@ def main() -> int:
         print(f"clienthello build failed: {e}", file=sys.stderr)
         return 1
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(5.0)
     try:
+        if args.dstopts:
+            sock.setsockopt(
+                socket.IPPROTO_IPV6,
+                socket.IPV6_DSTOPTS,
+                _dstopts_header(args.dstopts),
+            )
         if args.src_port:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("", args.src_port))

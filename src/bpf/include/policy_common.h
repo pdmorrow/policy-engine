@@ -102,6 +102,19 @@ _Static_assert(IPV6_MAX_HDR_CHAIN <= 0xfff, "IP6_WALK_OFF_MASK too narrow");
 /* Largest L3 offset the walk accepts: Ethernet + two VLAN tags is 22. */
 #define IP6_WALK_MAX_L3_OFF 64
 
+/*
+ * Largest L4 header offset the parser returns: an IPv6 header at
+ * IP6_WALK_MAX_L3_OFF with an IPV6_MAX_HDR_CHAIN-byte extension header chain
+ * (IPv4 tops out at 22 + 60).  The SNI and QUIC inspectors bound l4_off by it
+ * for the verifier, so it must cover every offset the parser can produce: a
+ * smaller bound let padding extension headers push the L4 header out of the
+ * inspectors' reach, where the flow skipped SNI rules entirely.
+ */
+#define MAX_L4_OFF (IP6_WALK_MAX_L3_OFF + IPV6_MAX_HDR_CHAIN)
+/* match_sni_in_packet's ClientHello walk caps its offsets at 0x3000; leave
+ * room past MAX_L4_OFF for the TCP header and ClientHello prefix. */
+_Static_assert(MAX_L4_OFF + 0x400 <= 0x3000, "MAX_L4_OFF too close to 0x3000");
+
 /* Flow verdict cache.
  * Generic "decide once per flow, fast-path the rest" primitive.  Used by the
  * Suricata IPS path (cached DROP verdicts from EVE alerts), the QUIC SNI
@@ -962,8 +975,9 @@ match_sni_in_packet(void *data, const void *data_end, __u16 l4_off,
   /* Bound l4_off before using it as a variable packet offset.  Without this
    * the BPF verifier tracks var_off as the full __u16 range [0, 65535] and
    * fails to propagate packet-pointer range updates across sibling registers
-   * after bounds checks. */
-  if (l4_off > 512)
+   * after bounds checks.  The parser never produces more than MAX_L4_OFF, so
+   * this never rejects a parsed packet. */
+  if (l4_off > MAX_L4_OFF)
     return 0;
   __u32 off = l4_off;
 

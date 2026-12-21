@@ -1112,7 +1112,7 @@ int tc_quic_initial_inspect(struct __sk_buff *ctx) {
   const void *data_end = (void *)(long)ctx->data_end;
 
   __u16 l4_off = meta->l4_off;
-  if (l4_off > 512)
+  if (l4_off > MAX_L4_OFF) /* never, for a parsed packet */
     goto pass_through;
 
   __u32 q_off = (__u32)l4_off + 8;

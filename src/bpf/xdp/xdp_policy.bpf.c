@@ -811,7 +811,7 @@ int xdp_quic_initial_inspect(struct xdp_md *ctx) {
 
   /* Bound l4_off so the verifier sees a constrained packet offset. */
   __u16 l4_off = meta->l4_off;
-  if (l4_off > 512)
+  if (l4_off > MAX_L4_OFF) /* never, for a parsed packet */
     goto pass_through;
 
   /* UDP header is 8 bytes; QUIC payload starts at l4_off + 8. */

@@ -54,9 +54,11 @@ _QUIC_SCRIPT_REMOTE = "/usr/local/bin/quic_sni_send.py"
 _LISTENER_SCRIPT = """
 import socket, sys
 port = int(sys.argv[1])
-s = socket.socket()
+# Dual-stack: IPv4 clients arrive as v4-mapped addresses.
+s = socket.socket(socket.AF_INET6)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("0.0.0.0", port))
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+s.bind(("::", port))
 s.listen(128)
 while True:
     try:
@@ -194,6 +196,22 @@ def client_ip_v4(client_interface) -> netaddr.IPAddress:
     ip = client_interface.get_ip_address()
     if ip is None:
         pytest.skip("No IPv4 address configured on client interface")
+    return ip
+
+
+@pytest.fixture(scope="package")
+def server_ip_v6(server_interface) -> netaddr.IPAddress:
+    ip = server_interface.get_ipv6_address()
+    if ip is None:
+        pytest.skip("No IPv6 address configured on server interface")
+    return ip
+
+
+@pytest.fixture(scope="package")
+def client_ip_v6(client_interface) -> netaddr.IPAddress:
+    ip = client_interface.get_ipv6_address()
+    if ip is None:
+        pytest.skip("No IPv6 address configured on client interface")
     return ip
 
 
@@ -403,8 +421,12 @@ def tls_sender(nodes, scapy_installed) -> Iterator[Callable]:
         *,
         pad_to: int = 0,
         src_port: int = 0,
+        dstopts: int = 0,
     ) -> str:
         cmd = f"python3 {_TLS_SCRIPT_REMOTE} {target_ip} {target_port} {sni}"
+        if dstopts:
+            # IPV6_DSTOPTS needs CAP_NET_RAW.
+            cmd = f"sudo {cmd} --dstopts {dstopts}"
         if pad_to:
             cmd += f" --pad-to {pad_to}"
         if src_port:
