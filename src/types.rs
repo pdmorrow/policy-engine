@@ -70,8 +70,10 @@ pub const MAX_DST_ENTRIES_PER_GROUP: u32 = 512;
 /// Maximum L4 rules stored at each destination LPM leaf
 pub const MAX_L4_RULES: usize = 8;
 
-/// Maximum ancestor walk depth per LPM level
-pub const MAX_LPM_ANCESTORS: usize = 8;
+/// Maximum ancestor walk depth per LPM level (MAX_LPM_ANCESTORS in
+/// policy_common.h): the data plane visits at most this many nested prefixes
+/// per trie, so rules nesting deeper are refused when added.
+pub const MAX_LPM_ANCESTORS: usize = 6;
 
 /// Dispatcher slot for the built-in TLS SNI inspection tail call program (XDP ingress)
 pub const XDP_DISPATCHER_SNI_SLOT: u32 = 0;
