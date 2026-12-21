@@ -483,8 +483,9 @@ flow_inspect_key_from_flow_reversed(struct flow_inspect_key *k,
  * would misattribute harvested counters to the wrong rule.
  */
 struct flow_verdict {
-  __u32 action; /* ACTION_PASS or ACTION_DROP */
-  __u32 _pad;
+  __u32 action;       /* ACTION_PASS or ACTION_DROP */
+  __u32 mac_tag;      /* 0, or the flow_mac_tag() of the L2 addresses an SNI/QUIC
+                         verdict was decided for — see flow_mac_tag */
   __u64 timestamp_ns; /* When the verdict was set; part of the entry identity
                          userspace uses to detect in-place replacement */
   __u64 expires_ns;   /* Auto-expire timestamp (0 = never) */
@@ -501,6 +502,72 @@ struct flow_verdict {
                          verdict_harvest.rs) so the per-packet fast path
                          avoids a HASH lookup and two shared atomic adds. */
 }; /* 56 bytes */
+
+/*
+ * MAC binding for SNI / QUIC verdicts.
+ *
+ * Plain policy verdicts that depend on a MAC rule are never cached
+ * (rule_per_packet), but an SNI verdict has to be: only the ClientHello
+ * carries the SNI, so later packets of the flow can get its verdict nowhere
+ * else.  If a MAC rule took part in deciding it (as a candidate, or in the
+ * no-match fallback walk), the verdict holds only for the L2 addresses it was
+ * decided for, so it records a tag of them in mac_tag.  A cache hit from other
+ * MACs is a miss (FV_MAC_MISMATCH): the packet is re-walked for its own MACs
+ * without touching the entry, and if SNI rules apply to it, it is dropped,
+ * since its SNI cannot be known without the ClientHello.
+ *
+ * The tag is a 32-bit keyed hash, not the addresses: the value has 4 spare
+ * bytes, and growing it past 56 B breaks the 128-byte element stride above for
+ * every entry.  The key is a random per-host secret (lazily drawn by the
+ * datapath, in a pinned map so tags survive daemon restarts along with the
+ * cache), so a spoofer cannot pick a colliding MAC; a blind guess matches with
+ * probability 2^-32 per frame.  0 means "not MAC-bound".
+ */
+#define FV_MAC_MISMATCH (-2)
+
+/* The tag key: the map's only element (a __u64, for the 64-bit cmpxchg the
+ * BPF target supports), drawn on first use; never 0 once drawn. */
+static __always_inline __u32 mac_tag_secret_get(void *secret_map) {
+  __u32 zero = 0;
+  __u64 *s = bpf_map_lookup_elem(secret_map, &zero);
+  if (!s)
+    return 0;
+  if (*s == 0)
+    __sync_val_compare_and_swap(s, 0, (__u64)bpf_get_prandom_u32() | 1);
+  return (__u32)*s;
+}
+
+#define MAC_TAG_ROL32(x, k) (((x) << (k)) | ((x) >> (32 - (k))))
+
+/* Keyed tag of a frame's src+dst MAC, never 0 (jhash_3words mixing). */
+static __always_inline __u32 flow_mac_tag(void *secret_map, const __u8 *src,
+                                          const __u8 *dst) {
+  __u32 a, b, c;
+  __builtin_memcpy(&a, src, 4);
+  __builtin_memcpy(&b, src + 4, 2);
+  __builtin_memcpy((__u8 *)&b + 2, dst, 2);
+  __builtin_memcpy(&c, dst + 2, 4);
+  __u32 iv = 0xdeadbeef + 12 + mac_tag_secret_get(secret_map);
+  a += iv;
+  b += iv;
+  c += iv;
+  /* __jhash_final */
+  c ^= b;
+  c -= MAC_TAG_ROL32(b, 14);
+  a ^= c;
+  a -= MAC_TAG_ROL32(c, 11);
+  b ^= a;
+  b -= MAC_TAG_ROL32(a, 25);
+  c ^= b;
+  c -= MAC_TAG_ROL32(b, 16);
+  a ^= c;
+  a -= MAC_TAG_ROL32(c, 4);
+  b ^= a;
+  b -= MAC_TAG_ROL32(a, 14);
+  c ^= b;
+  c -= MAC_TAG_ROL32(b, 24);
+  return c ? c : 1;
+}
 
 #ifdef SURICATA_IPS
 /*
@@ -895,6 +962,8 @@ struct policy_event {
  *     userspace needs no rule-table scan.
  *   - fallback_action / fallback_rule_id: PASS or DROP for when none of them
  *     matches (or the ClientHello has no SNI) — see *_sni_no_match_action.
+ *   - mac_tag: non-zero when a MAC rule took part in either, so the verdict
+ *     must be bound to this frame's MACs (see flow_mac_tag).
  */
 #define QUIC_INSPECT_PAYLOAD_MAX 1280
 #define QUIC_INSPECT_MAX_DCID_LEN 20 /* RFC 9000: max DCID length */
@@ -915,6 +984,7 @@ struct quic_inspect_event {
   __u8 payload[QUIC_INSPECT_PAYLOAD_MAX];
   __u64 fallback_rule_id; /* Rule deciding fallback_action (0 = default) */
   struct sni_pending_entry cands[MAX_L4_RULES];
+  __u32 mac_tag; /* flow_verdict.mac_tag for the verdict userspace writes */
 } __attribute__((packed));
 
 /* XDP attach modes */
@@ -1411,6 +1481,10 @@ static __always_inline int match_quic_version(__u16 pkt_flags,
  */
 #define RULE_MATCHES 1
 #define RULE_PER_PACKET 2
+/* RULE_MAC_BOUND: the rule's MAC criteria were checked against the packet
+ * (implies RULE_PER_PACKET), so a verdict it took part in can only be cached
+ * bound to the packet's MACs (see flow_mac_tag). */
+#define RULE_MAC_BOUND 4
 
 /*
  * Does this rule's say in the verdict depend on per-packet state outside the

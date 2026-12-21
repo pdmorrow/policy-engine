@@ -538,7 +538,9 @@ unsafe impl plain::Plain for FlowVerdictKey {}
 #[derive(Clone, Copy, Default)]
 pub struct FlowVerdict {
     pub action: u32,
-    pub _pad: u32,
+    /// 0, or the keyed tag of the L2 addresses an SNI/QUIC verdict was decided
+    /// for (`flow_mac_tag` in policy_common.h): frames from other MACs miss it.
+    pub mac_tag: u32,
     pub timestamp_ns: u64,
     pub expires_ns: u64,
     pub packets: u64,
@@ -564,6 +566,7 @@ impl fmt::Debug for FlowVerdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FlowVerdict")
             .field("action", &PolicyAction::from(self.action))
+            .field("mac_tag", &self.mac_tag)
             .field("timestamp_ns", &self.timestamp_ns)
             .field("expires_ns", &self.expires_ns)
             .field("packets", &self.packets)
@@ -2507,7 +2510,7 @@ mod tests {
         fn flow_verdict_debug() {
             let v = FlowVerdict {
                 action: PolicyAction::Drop as u32,
-                _pad: 0,
+                mac_tag: 0,
                 timestamp_ns: 12345,
                 expires_ns: 99999,
                 packets: 5,

@@ -32,6 +32,8 @@ Tests cover:
   Verdict cache
   - Frames from another MAC on the same 5-tuple don't reuse a verdict cached
     for the first MAC (fall-through PASS, allow-listed MAC PASS, egress)
+  - Nor do they reuse an SNI verdict a MAC rule took part in: they are decided
+    for their own MAC, and dropped if SNI rules apply (ingress, egress)
 """
 
 import logging
@@ -1146,4 +1148,300 @@ class TestMacVerdictCache:
         assert spoofed >= _FRAMES, (
             f"spoofed-MAC frames on the real MAC's 5-tuple got {spoofed}/{_FRAMES} "
             f"drops: they reused the PASS cached for the real MAC"
+        )
+
+
+# Sends TCP/IPv4 frames from an AF_PACKET socket (like _FRAME_SENDER), all on
+# one 5-tuple.  With CH set, the first frame carries a TLS ClientHello with
+# SNI: the XDP/TC SNI parser reads any segment's payload, so no handshake is
+# needed.  The rest carry plain data, like the segments that follow a real
+# ClientHello and can only get the flow's verdict from the cache.
+_TCP_FRAME_SENDER = """
+import errno, socket, struct, time
+
+IFACE, SRC_MAC, DST_MAC = {iface!r}, {src_mac!r}, {dst_mac!r}
+SRC, DST, SPORT, DPORT, COUNT = {src!r}, {dst!r}, {sport}, {dport}, {count}
+CH = {ch!r}
+
+def csum(b):
+    if len(b) % 2:
+        b += b'\\x00'
+    s = sum(struct.unpack('!%dH' % (len(b) // 2), b))
+    s = (s >> 16) + (s & 0xffff)
+    return ~(s + (s >> 16)) & 0xffff
+
+def client_hello(name):
+    n = name.encode()
+    sni = struct.pack('!HBH', len(n) + 3, 0, len(n)) + n
+    ext = struct.pack('!HH', 0, len(sni)) + sni
+    body = (b'\\x03\\x03' + b'\\x11' * 32 + b'\\x00' + struct.pack('!HH', 2, 0x1301)
+            + b'\\x01\\x00' + struct.pack('!H', len(ext)) + ext)
+    hs = b'\\x01' + len(body).to_bytes(3, 'big') + body
+    return b'\\x16\\x03\\x01' + struct.pack('!H', len(hs)) + hs
+
+mac = lambda m: bytes.fromhex(m.replace(':', ''))
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind((IFACE, 0))
+for i in range(COUNT):
+    payload = client_hello(CH) if (CH and i == 0) else b'tls-data' * 8
+    tcp = struct.pack('!HHIIBBHHH', SPORT, DPORT, 1000 + 64 * i, 1, 5 << 4,
+                      0x18, 65535, 0, 0) + payload
+    pseudo = struct.pack('!4s4sBBH', socket.inet_aton(SRC), socket.inet_aton(DST),
+                         0, 6, len(tcp))
+    tcp = tcp[:16] + struct.pack('!H', csum(pseudo + tcp)) + tcp[18:]
+    ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(tcp), 0x7000 + i, 0, 64,
+                     6, 0, socket.inet_aton(SRC), socket.inet_aton(DST))
+    ip = ip[:10] + struct.pack('!H', csum(ip)) + ip[12:]
+    try:
+        s.send(mac(DST_MAC) + mac(SRC_MAC) + b'\\x08\\x00' + ip + tcp)
+    except OSError as e:
+        if e.errno != errno.ENOBUFS:  # a TC egress drop; see _FRAME_SENDER
+            raise
+    time.sleep(0.05)
+s.close()
+"""
+
+_SNI_DPORT = 9443
+_SNI_SPORT = 41809
+_SNI_ALLOWED = "allowed.mac-sni.example"
+# A third MAC, on no frame: a rule for it makes the flow's verdict MAC-bound
+# without matching either sender.
+_OTHER_MAC = "de:ad:be:ef:00:09"
+
+
+def _send_tcp_frames(sender, iface, src_mac, dst_mac, src, dst, ch=None) -> None:
+    script = _TCP_FRAME_SENDER.format(
+        iface=iface,
+        src_mac=src_mac,
+        dst_mac=dst_mac,
+        src=str(src),
+        dst=str(dst),
+        sport=_SNI_SPORT,
+        dport=_SNI_DPORT,
+        count=_FRAMES,
+        ch=ch,
+    )
+    sender.ssh_command_with_stdin("sudo python3 -", stdin_data=script, timeout=15)
+
+
+class TestMacSniVerdictCache:
+    """An SNI verdict a MAC rule took part in must not apply to other MACs.
+
+    Unlike a plain policy verdict, an SNI verdict has to be cached even when a
+    MAC rule decided it: only the ClientHello carries the SNI, and the flow's
+    later segments can get its verdict nowhere else.  It used to be cached for
+    the 5-tuple alone, so frames from another MAC on that 5-tuple rode it.  It
+    is now bound to the MACs it was decided for; frames from other MACs are
+    decided for their own MACs, and dropped when SNI rules apply to them (their
+    SNI cannot be known).
+    """
+
+    def _add(self, policy_client, direction, **kw):
+        result = policy_client.add_rule(
+            AddRuleOptions(protocol="tcp", dport=_SNI_DPORT, **kw), direction=direction
+        )
+        assert result.success, f"add_rule failed: {result.message}"
+
+    def test_ingress_spoofed_mac_does_not_ride_mac_sni_allowlist(
+        self,
+        nodes,
+        policy_client,
+        attached_ingress,
+        clean_ingress_rules,
+        server_interface,
+        client_interface,
+        client_ip_v4,
+        server_ip_v4,
+        client_network_v4,
+        client_mac,
+        server_mac,
+    ):
+        """PASS sni=allowed for the client's MAC only, on the client's /32, in
+        front of a DROP for its subnet (scoped to the test port, so other
+        traffic on the interface can't show up in the drop count).
+
+        The client's ClientHello matches and the flow's PASS is cached.  A
+        spoofed MAC's segments on that 5-tuple fall through to the subnet
+        DROP; they must not ride the client's cached PASS.
+        """
+        client = nodes["client"]
+        self._add(
+            policy_client,
+            "ingress",
+            interface=attached_ingress,
+            src=f"{client_ip_v4}/32",
+            actions=[("pass", 0)],
+            sni=_SNI_ALLOWED,
+            src_mac=client_mac,
+            rule_id=98080,
+        )
+        self._add(
+            policy_client,
+            "ingress",
+            interface=attached_ingress,
+            src=client_network_v4,
+            actions=[("drop", 0)],
+            rule_id=98084,
+        )
+
+        def send(src_mac, ch=None):
+            return lambda: _send_tcp_frames(
+                client,
+                client_interface.if_name,
+                src_mac,
+                server_mac,
+                client_ip_v4,
+                server_ip_v4,
+                ch,
+            )
+
+        real = _drops_for(
+            policy_client,
+            server_interface.if_name,
+            "ingress",
+            send(client_mac, _SNI_ALLOWED),
+        )
+        assert real == 0, f"allow-listed MAC's flow should pass, got {real} drops"
+
+        spoofed = _drops_for(
+            policy_client, server_interface.if_name, "ingress", send(_SPOOF_MAC)
+        )
+        logger.info(f"Ingress spoofed MAC after MAC+SNI PASS: drops={spoofed}")
+        assert spoofed >= _FRAMES, (
+            f"spoofed-MAC segments on the allow-listed flow got {spoofed}/{_FRAMES} "
+            f"drops: they rode the SNI PASS cached for the allow-listed MAC"
+        )
+
+    def test_ingress_mac_bound_sni_verdict_fails_closed_for_other_mac(
+        self,
+        nodes,
+        policy_client,
+        attached_ingress,
+        clean_ingress_rules,
+        server_interface,
+        client_interface,
+        client_ip_v4,
+        server_ip_v4,
+        client_network_v4,
+        client_mac,
+        server_mac,
+    ):
+        """PASS sni=allowed (any MAC) plus a DROP rule for a third MAC.
+
+        The DROP rule makes the client's SNI PASS MAC-bound.  The client's own
+        later segments must keep riding it (the tag matches).  A spoofed MAC's
+        segments carry no ClientHello, yet the SNI rule applies to them, so
+        they are dropped rather than given a PASS their SNI was never checked
+        for.
+        """
+        client = nodes["client"]
+        self._add(
+            policy_client,
+            "ingress",
+            interface=attached_ingress,
+            src=client_network_v4,
+            actions=[("pass", 0)],
+            sni=_SNI_ALLOWED,
+            rule_id=98081,
+        )
+        self._add(
+            policy_client,
+            "ingress",
+            interface=attached_ingress,
+            src=client_network_v4,
+            actions=[("drop", 0)],
+            src_mac=_OTHER_MAC,
+            rule_id=98082,
+        )
+
+        def send(src_mac, ch=None):
+            return lambda: _send_tcp_frames(
+                client,
+                client_interface.if_name,
+                src_mac,
+                server_mac,
+                client_ip_v4,
+                server_ip_v4,
+                ch,
+            )
+
+        iface = server_interface.if_name
+        real = _drops_for(
+            policy_client, iface, "ingress", send(client_mac, _SNI_ALLOWED)
+        )
+        assert real == 0, f"client's SNI-allowed flow should pass, got {real} drops"
+        again = _drops_for(policy_client, iface, "ingress", send(client_mac))
+        assert again == 0, (
+            f"client's later segments got {again} drops: its own MAC-bound "
+            f"verdict did not match it"
+        )
+
+        spoofed = _drops_for(policy_client, iface, "ingress", send(_SPOOF_MAC))
+        logger.info(f"Ingress spoofed MAC on MAC-bound SNI flow: drops={spoofed}")
+        assert spoofed >= _FRAMES, (
+            f"spoofed-MAC segments got {spoofed}/{_FRAMES} drops: they rode the "
+            f"client's SNI PASS"
+        )
+
+        # The spoofed frames must not have replaced the client's verdict.
+        after = _drops_for(policy_client, iface, "ingress", send(client_mac))
+        assert after == 0, f"client's flow got {after} drops after the spoofed frames"
+
+    def test_egress_spoofed_mac_does_not_ride_mac_sni_allowlist(
+        self,
+        nodes,
+        policy_client,
+        attached_egress,
+        clean_egress_rules,
+        server_interface,
+        server_ip_v4,
+        server_network_v4,
+        client_ip_v4,
+        client_mac,
+        server_mac,
+    ):
+        """Egress mirror of the MAC+SNI allow-list test."""
+        assert not server_network_v4.endswith("/32"), "need a subnet wider than /32"
+        server = nodes["server"]
+        self._add(
+            policy_client,
+            "egress",
+            interface=attached_egress,
+            src=f"{server_ip_v4}/32",
+            actions=[("pass", 0)],
+            sni=_SNI_ALLOWED,
+            src_mac=server_mac,
+            rule_id=98083,
+        )
+        self._add(
+            policy_client,
+            "egress",
+            interface=attached_egress,
+            src=server_network_v4,
+            actions=[("drop", 0)],
+            rule_id=98085,
+        )
+        iface = server_interface.if_name
+
+        def send(src_mac, ch=None):
+            return lambda: _send_tcp_frames(
+                server,
+                iface,
+                src_mac,
+                client_mac,
+                server_ip_v4,
+                client_ip_v4,
+                ch,
+            )
+
+        real = _drops_for(
+            policy_client, iface, "egress", send(server_mac, _SNI_ALLOWED)
+        )
+        assert real == 0, f"allow-listed MAC's flow should pass, got {real} drops"
+
+        spoofed = _drops_for(policy_client, iface, "egress", send(_SPOOF_MAC))
+        logger.info(f"Egress spoofed MAC after MAC+SNI PASS: drops={spoofed}")
+        assert spoofed >= _FRAMES, (
+            f"spoofed-MAC segments on the allow-listed flow got {spoofed}/{_FRAMES} "
+            f"drops: they rode the SNI PASS cached for the allow-listed MAC"
         )

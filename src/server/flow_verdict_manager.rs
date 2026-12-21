@@ -116,7 +116,7 @@ pub fn enforce_alert(
     let now_ns = monotonic_now_ns();
     let verdict = FlowVerdict {
         action: PolicyAction::Drop as u32,
-        _pad: 0,
+        mac_tag: 0,
         timestamp_ns: now_ns,
         expires_ns: now_ns + verdict_ttl_ns,
         packets: 0,
