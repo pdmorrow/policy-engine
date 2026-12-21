@@ -966,6 +966,11 @@ impl PolicyService {
         let lifecycle = self.build_lifecycle(&params);
 
         let rule_id = self.add_rule_inner(params.clone())?;
+        // Keep the id add_rule_inner assigned: the scheduler re-adds these
+        // params on each window open, and must install under the same id that
+        // the registry (and deactivation) knows the rule by.
+        let mut params = params;
+        params.id = Some(rule_id);
 
         // Register the rule if it has a lifecycle constraint.
         if let Some(lk) = lifecycle {
@@ -1311,9 +1316,6 @@ impl PolicyService {
             ));
         }
 
-        // Parse protocol
-        let protocol: Protocol = params.protocol.as_str().try_into()?;
-
         // Generate rule ID if not provided
         let rule_id = params.id.unwrap_or_else(|| {
             use std::time::{SystemTime, UNIX_EPOCH};
@@ -1323,66 +1325,13 @@ impl PolicyService {
                 .unwrap_or(1)
         });
 
-        // Parse source and destination networks
-        let src_str = params.src.as_deref().unwrap_or("0.0.0.0/0");
-        let src_net: ipnetwork::IpNetwork = src_str
-            .parse()
-            .map_err(|e| anyhow!("Invalid source CIDR: {}", e))?;
-
-        let dst_str = params.dst.as_deref().unwrap_or_else(|| {
-            if src_net.is_ipv6() {
-                "::/0"
-            } else {
-                "0.0.0.0/0"
-            }
-        });
-        let dst_net: ipnetwork::IpNetwork = dst_str
-            .parse()
-            .map_err(|e| anyhow!("Invalid destination CIDR: {}", e))?;
-
-        let (src_net, dst_net) = if params.src.is_none() && dst_net.is_ipv6() {
-            let src_net: ipnetwork::IpNetwork =
-                "::/0".parse().expect("Failed to parse default IPv6 source");
-            (src_net, dst_net)
-        } else {
-            (src_net, dst_net)
-        };
-
-        // Auto-convert ICMP to ICMPv6 for IPv6 rules
-        let protocol = if src_net.is_ipv6() && *protocol == IPPROTO_ICMP as u8 {
-            Protocol::new(IPPROTO_ICMPV6 as u8)
-        } else {
-            protocol
-        };
-
-        // Validate and parse SNI pattern
-        let sni_config = if let Some(ref sni_pattern) = params.sni {
-            let pattern = sni_pattern.trim().to_lowercase();
-            if pattern.is_empty() {
-                None
-            } else if let Some(suffix) = pattern.strip_prefix("*.") {
-                if suffix.is_empty() {
-                    return Err(anyhow!("SNI wildcard pattern requires a domain after '*.'"));
-                }
-                if suffix.len() >= crate::types::MAX_SNI_LEN {
-                    return Err(anyhow!(
-                        "SNI pattern too long (max {} characters)",
-                        crate::types::MAX_SNI_LEN - 1
-                    ));
-                }
-                Some((crate::types::SNI_MATCH_SUFFIX, suffix.to_string()))
-            } else {
-                if pattern.len() >= crate::types::MAX_SNI_LEN {
-                    return Err(anyhow!(
-                        "SNI pattern too long (max {} characters)",
-                        crate::types::MAX_SNI_LEN - 1
-                    ));
-                }
-                Some((crate::types::SNI_MATCH_EXACT, pattern))
-            }
-        } else {
-            None
-        };
+        let RuleMatch {
+            src_net,
+            dst_net,
+            protocol,
+            sni: sni_config,
+        } = parse_rule_match(&params)?;
+        let protocol = Protocol::new(protocol);
 
         // SNI matching applies to either TCP (TLS handshake, parsed in-kernel
         // by the SNI tail call) or UDP (QUIC Initial, decrypted in userspace by
@@ -1431,6 +1380,16 @@ impl PolicyService {
             dst_mac: params.dst_mac,
         };
 
+        // Scheduled rules outside their window are not in the maps, so the
+        // installed-rule checks below can't see them; compare against their
+        // registered params instead, or the pair would clash on activation.
+        if let Some(existing_id) = self.find_duplicate_inactive_rule(&params, rule_id) {
+            return Err(anyhow!(
+                "A rule with identical match criteria already exists (rule {}, scheduled, currently inactive) on this interface/direction",
+                existing_id
+            ));
+        }
+
         match (&src_net, &dst_net) {
             (ipnetwork::IpNetwork::V4(s), ipnetwork::IpNetwork::V4(d)) => {
                 let src_key = SrcLpmKeyV4::new(params.ifindex, s.network(), s.prefix());
@@ -1447,7 +1406,9 @@ impl PolicyService {
                 rule.set_actions(&lpm_actions);
                 rule.set_mac_filter(params.src_mac, params.dst_mac);
 
+                let installed = self.bpf_ops.list_policy_rules_v4(params.direction)?;
                 if let Some(existing_id) = self.find_duplicate_rule_v4(
+                    &installed,
                     &src_key,
                     &dst_key,
                     &rule,
@@ -1459,6 +1420,18 @@ impl PolicyService {
                         existing_id
                     ));
                 }
+
+                // Inactive scheduled rules hold no map entries but will be
+                // installed when their window opens, so their prefixes count.
+                let inactive = self.inactive_rule_keys_v4(params.direction, rule_id);
+                check_lpm_nesting_v4(
+                    installed
+                        .iter()
+                        .map(|(s, d, _)| (*s, *d))
+                        .chain(inactive.iter().copied()),
+                    &src_key,
+                    &dst_key,
+                )?;
 
                 self.bpf_ops
                     .add_policy_rule_v4(&src_key, &dst_key, &rule, params.direction)
@@ -1479,7 +1452,9 @@ impl PolicyService {
                 rule.set_actions(&lpm_actions);
                 rule.set_mac_filter(params.src_mac, params.dst_mac);
 
+                let installed = self.bpf_ops.list_policy_rules_v6(params.direction)?;
                 if let Some(existing_id) = self.find_duplicate_rule_v6(
+                    &installed,
                     &src_key,
                     &dst_key,
                     &rule,
@@ -1491,6 +1466,18 @@ impl PolicyService {
                         existing_id
                     ));
                 }
+
+                // Inactive scheduled rules hold no map entries but will be
+                // installed when their window opens, so their prefixes count.
+                let inactive = self.inactive_rule_keys_v6(params.direction, rule_id);
+                check_lpm_nesting_v6(
+                    installed
+                        .iter()
+                        .map(|(s, d, _)| (*s, *d))
+                        .chain(inactive.iter().copied()),
+                    &src_key,
+                    &dst_key,
+                )?;
 
                 self.bpf_ops
                     .add_policy_rule_v6(&src_key, &dst_key, &rule, params.direction)
@@ -1595,6 +1582,84 @@ impl PolicyService {
         true
     }
 
+    /// The rule_id of an inactive registered rule (a scheduled rule outside
+    /// its window) in the same interface and direction whose match criteria
+    /// are identical to `params`, skipping `rule_id` itself.
+    fn find_duplicate_inactive_rule(&self, params: &AddRuleParams, rule_id: u64) -> Option<u64> {
+        let new = parse_rule_match(params).ok()?;
+        self.rule_registry
+            .list()
+            .filter(|m| {
+                m.direction == params.direction
+                    && m.state == RuleState::Inactive
+                    && m.rule_id != rule_id
+                    && m.params.ifindex == params.ifindex
+                    && m.params.sport == params.sport
+                    && m.params.dport == params.dport
+                    && m.params.quic_version == params.quic_version
+                    && m.params.src_mac == params.src_mac
+                    && m.params.dst_mac == params.dst_mac
+                    && parse_rule_match(&m.params).ok().as_ref() == Some(&new)
+            })
+            .map(|m| m.rule_id)
+            .next()
+    }
+
+    /// Keys of the registered rules in `direction` that are not currently in
+    /// the maps (scheduled rules outside their window), except `exclude_id`.
+    fn inactive_rule_params(
+        &self,
+        direction: Direction,
+        exclude_id: u64,
+    ) -> impl Iterator<Item = (ipnetwork::IpNetwork, ipnetwork::IpNetwork, u32)> + '_ {
+        self.rule_registry
+            .list()
+            .filter(move |m| {
+                m.direction == direction
+                    && m.state == RuleState::Inactive
+                    && m.rule_id != exclude_id
+            })
+            .filter_map(|m| {
+                parse_rule_nets(&m.params)
+                    .ok()
+                    .map(|(s, d)| (s, d, m.params.ifindex))
+            })
+    }
+
+    /// IPv4 keys of [`Self::inactive_rule_params`].
+    fn inactive_rule_keys_v4(
+        &self,
+        direction: Direction,
+        exclude_id: u64,
+    ) -> Vec<(SrcLpmKeyV4, LpmKeyV4)> {
+        self.inactive_rule_params(direction, exclude_id)
+            .filter_map(|(s, d, ifindex)| match (s, d) {
+                (ipnetwork::IpNetwork::V4(s), ipnetwork::IpNetwork::V4(d)) => Some((
+                    SrcLpmKeyV4::new(ifindex, s.network(), s.prefix()),
+                    LpmKeyV4::new(d.network(), d.prefix()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// IPv6 keys of [`Self::inactive_rule_params`].
+    fn inactive_rule_keys_v6(
+        &self,
+        direction: Direction,
+        exclude_id: u64,
+    ) -> Vec<(SrcLpmKeyV6, LpmKeyV6)> {
+        self.inactive_rule_params(direction, exclude_id)
+            .filter_map(|(s, d, ifindex)| match (s, d) {
+                (ipnetwork::IpNetwork::V6(s), ipnetwork::IpNetwork::V6(d)) => Some((
+                    SrcLpmKeyV6::new(ifindex, s.network(), s.prefix()),
+                    LpmKeyV6::new(d.network(), d.prefix()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Return the rule_id of an already-installed IPv4 rule whose full match
     /// criteria (interface, src/dst prefix, ports, protocol, SNI, QUIC, MAC) are
     /// identical to the candidate, or `None` if no such rule exists. Rules with
@@ -1602,13 +1667,14 @@ impl PolicyService {
     /// re-activation never collide with themselves.
     fn find_duplicate_rule_v4(
         &self,
+        installed: &[(SrcLpmKeyV4, LpmKeyV4, L4Rule)],
         src_key: &SrcLpmKeyV4,
         dst_key: &LpmKeyV4,
         rule: &L4Rule,
         new: &CandidateMatch,
         direction: Direction,
     ) -> Result<Option<u64>> {
-        for (e_src, e_dst, e_rule) in self.bpf_ops.list_policy_rules_v4(direction)? {
+        for (e_src, e_dst, e_rule) in installed {
             if e_rule.rule_id == rule.rule_id {
                 continue;
             }
@@ -1617,7 +1683,7 @@ impl PolicyService {
                 && e_src.addr == src_key.addr
                 && e_dst.prefixlen == dst_key.prefixlen
                 && e_dst.addr == dst_key.addr
-                && self.l4_match_equal(rule, new, &e_rule, direction)
+                && self.l4_match_equal(rule, new, e_rule, direction)
             {
                 return Ok(Some(e_rule.rule_id));
             }
@@ -1628,13 +1694,14 @@ impl PolicyService {
     /// IPv6 counterpart of [`find_duplicate_rule_v4`].
     fn find_duplicate_rule_v6(
         &self,
+        installed: &[(SrcLpmKeyV6, LpmKeyV6, L4Rule)],
         src_key: &SrcLpmKeyV6,
         dst_key: &LpmKeyV6,
         rule: &L4Rule,
         new: &CandidateMatch,
         direction: Direction,
     ) -> Result<Option<u64>> {
-        for (e_src, e_dst, e_rule) in self.bpf_ops.list_policy_rules_v6(direction)? {
+        for (e_src, e_dst, e_rule) in installed {
             if e_rule.rule_id == rule.rule_id {
                 continue;
             }
@@ -1643,7 +1710,7 @@ impl PolicyService {
                 && e_src.addr == src_key.addr
                 && e_dst.prefixlen == dst_key.prefixlen
                 && e_dst.addr == dst_key.addr
-                && self.l4_match_equal(rule, new, &e_rule, direction)
+                && self.l4_match_equal(rule, new, e_rule, direction)
             {
                 return Ok(Some(e_rule.rule_id));
             }
@@ -2396,6 +2463,220 @@ pub fn load_flow_export_config() -> Option<FlowExportConfig> {
     serde_json::from_str(&data).ok()
 }
 
+/// Source and destination networks of a rule, with the defaults `add_rule`
+/// applies: any source, and any destination of the source's family (an
+/// omitted source takes the destination's family).
+fn parse_rule_nets(params: &AddRuleParams) -> Result<(ipnetwork::IpNetwork, ipnetwork::IpNetwork)> {
+    let src_str = params.src.as_deref().unwrap_or("0.0.0.0/0");
+    let src_net: ipnetwork::IpNetwork = src_str
+        .parse()
+        .map_err(|e| anyhow!("Invalid source CIDR: {}", e))?;
+
+    let dst_str = params.dst.as_deref().unwrap_or_else(|| {
+        if src_net.is_ipv6() {
+            "::/0"
+        } else {
+            "0.0.0.0/0"
+        }
+    });
+    let dst_net: ipnetwork::IpNetwork = dst_str
+        .parse()
+        .map_err(|e| anyhow!("Invalid destination CIDR: {}", e))?;
+
+    if params.src.is_none() && dst_net.is_ipv6() {
+        let src_net: ipnetwork::IpNetwork =
+            "::/0".parse().expect("Failed to parse default IPv6 source");
+        return Ok((src_net, dst_net));
+    }
+    Ok((src_net, dst_net))
+}
+
+/// A rule's network/protocol/SNI match criteria, normalized the way
+/// `add_rule` installs them, so two rules' criteria compare with `==`.
+#[derive(Debug, PartialEq, Eq)]
+struct RuleMatch {
+    /// Networks with host bits cleared.
+    src_net: ipnetwork::IpNetwork,
+    dst_net: ipnetwork::IpNetwork,
+    /// IP protocol number, ICMP already turned into ICMPv6 for IPv6 rules.
+    protocol: u8,
+    /// SNI match type and lowercased pattern (suffix without the `*.`).
+    sni: Option<(u8, String)>,
+}
+
+/// Parse and validate the match criteria of `params`.
+fn parse_rule_match(params: &AddRuleParams) -> Result<RuleMatch> {
+    let protocol: Protocol = params.protocol.as_str().try_into()?;
+    let (src_net, dst_net) = parse_rule_nets(params)?;
+    let normalize = |n: ipnetwork::IpNetwork| {
+        ipnetwork::IpNetwork::new(n.network(), n.prefix()).expect("prefix already valid")
+    };
+
+    // Auto-convert ICMP to ICMPv6 for IPv6 rules
+    let protocol = if src_net.is_ipv6() && *protocol == IPPROTO_ICMP as u8 {
+        IPPROTO_ICMPV6 as u8
+    } else {
+        *protocol
+    };
+
+    // Validate and parse SNI pattern
+    let sni = if let Some(ref sni_pattern) = params.sni {
+        let pattern = sni_pattern.trim().to_lowercase();
+        if pattern.is_empty() {
+            None
+        } else if let Some(suffix) = pattern.strip_prefix("*.") {
+            if suffix.is_empty() {
+                return Err(anyhow!("SNI wildcard pattern requires a domain after '*.'"));
+            }
+            if suffix.len() >= crate::types::MAX_SNI_LEN {
+                return Err(anyhow!(
+                    "SNI pattern too long (max {} characters)",
+                    crate::types::MAX_SNI_LEN - 1
+                ));
+            }
+            Some((crate::types::SNI_MATCH_SUFFIX, suffix.to_string()))
+        } else {
+            if pattern.len() >= crate::types::MAX_SNI_LEN {
+                return Err(anyhow!(
+                    "SNI pattern too long (max {} characters)",
+                    crate::types::MAX_SNI_LEN - 1
+                ));
+            }
+            Some((crate::types::SNI_MATCH_EXACT, pattern))
+        }
+    } else {
+        None
+    };
+
+    Ok(RuleMatch {
+        src_net: normalize(src_net),
+        dst_net: normalize(dst_net),
+        protocol,
+        sni,
+    })
+}
+
+// -----------------------------------------------------------------------------
+// LPM nesting depth
+// -----------------------------------------------------------------------------
+//
+// The data plane (xdp/tc lookup_policy_v2) walks each LPM level, src trie and
+// then the dst trie of each src group it visits, at most MAX_LPM_ANCESTORS
+// times: each step looks up the next shorter stored prefix covering the
+// address.  A packet covered by more nested prefixes than that never reaches
+// the broadest ones, so e.g. a 0.0.0.0/0 DROP under seven more specific
+// entries is silently skipped and the packet gets the default action.  Such
+// rules are refused here instead.
+
+/// `addr` truncated to its first `plen` bits, zero-padded to 16 bytes, as a
+/// hashable prefix identity.
+fn masked_prefix(addr: &[u8], plen: u32) -> ([u8; 16], u32) {
+    let mut out = [0u8; 16];
+    let full = ((plen / 8) as usize).min(addr.len());
+    out[..full].copy_from_slice(&addr[..full]);
+    let rem = plen % 8;
+    if rem != 0 && full < addr.len() {
+        out[full] = addr[full] & (0xffu8 << (8 - rem));
+    }
+    (out, plen)
+}
+
+/// Deepest chain of nested prefixes running through `new` once it is added
+/// to `existing` (which may hold duplicates): over every stored prefix at or
+/// below `new`, the most stored prefixes covering it, which is how many steps
+/// the data-plane walk needs to get from it up to the broadest.
+fn lpm_nesting_depth<'a>(
+    existing: impl Iterator<Item = (&'a [u8], u32)>,
+    new: (&'a [u8], u32),
+) -> usize {
+    let set: std::collections::HashSet<([u8; 16], u32)> = existing
+        .chain(std::iter::once(new))
+        .map(|(a, l)| masked_prefix(a, l))
+        .collect();
+    let (new_addr, new_plen) = masked_prefix(new.0, new.1);
+    set.iter()
+        .filter(|(d, dlen)| *dlen >= new_plen && masked_prefix(d, new_plen).0 == new_addr)
+        .map(|(d, dlen)| {
+            (0..=*dlen)
+                .filter(|l| set.contains(&masked_prefix(d, *l)))
+                .count()
+        })
+        .max()
+        .unwrap_or(1)
+}
+
+/// Refuse a rule whose src prefix (among the src prefixes on its interface)
+/// or dst prefix (among the dst prefixes of its src group) would nest deeper
+/// than the data-plane ancestor walk reaches.
+fn check_lpm_nesting(level: &str, prefix: impl std::fmt::Display, depth: usize) -> Result<()> {
+    if depth > MAX_LPM_ANCESTORS {
+        return Err(anyhow!(
+            "{} prefix {} would be nested {} deep (max {}): the data plane only walks {} \
+             nested prefixes, so the broadest ones would never be matched",
+            level,
+            prefix,
+            depth,
+            MAX_LPM_ANCESTORS,
+            MAX_LPM_ANCESTORS
+        ));
+    }
+    Ok(())
+}
+
+fn check_lpm_nesting_v4(
+    existing: impl Iterator<Item = (SrcLpmKeyV4, LpmKeyV4)>,
+    src_key: &SrcLpmKeyV4,
+    dst_key: &LpmKeyV4,
+) -> Result<()> {
+    let installed: Vec<_> = existing.collect();
+    let (ifindex, src_plen) = (src_key.ifindex, src_key.prefixlen);
+    let src_depth = lpm_nesting_depth(
+        installed
+            .iter()
+            .filter(|(s, _)| s.ifindex == ifindex)
+            .map(|(s, _)| (&s.addr[..], s.addr_prefixlen() as u32)),
+        (&src_key.addr[..], src_key.addr_prefixlen() as u32),
+    );
+    check_lpm_nesting("Source", format!("{:?}", src_key), src_depth)?;
+    let dst_depth = lpm_nesting_depth(
+        installed
+            .iter()
+            .filter(|(s, _)| {
+                s.ifindex == ifindex && s.prefixlen == src_plen && s.addr == src_key.addr
+            })
+            .map(|(_, d)| (&d.addr[..], d.prefixlen)),
+        (&dst_key.addr[..], dst_key.prefixlen),
+    );
+    check_lpm_nesting("Destination", format!("{:?}", dst_key), dst_depth)
+}
+
+fn check_lpm_nesting_v6(
+    existing: impl Iterator<Item = (SrcLpmKeyV6, LpmKeyV6)>,
+    src_key: &SrcLpmKeyV6,
+    dst_key: &LpmKeyV6,
+) -> Result<()> {
+    let installed: Vec<_> = existing.collect();
+    let (ifindex, src_plen) = (src_key.ifindex, src_key.prefixlen);
+    let src_depth = lpm_nesting_depth(
+        installed
+            .iter()
+            .filter(|(s, _)| s.ifindex == ifindex)
+            .map(|(s, _)| (&s.addr[..], s.addr_prefixlen() as u32)),
+        (&src_key.addr[..], src_key.addr_prefixlen() as u32),
+    );
+    check_lpm_nesting("Source", format!("{:?}", src_key), src_depth)?;
+    let dst_depth = lpm_nesting_depth(
+        installed
+            .iter()
+            .filter(|(s, _)| {
+                s.ifindex == ifindex && s.prefixlen == src_plen && s.addr == src_key.addr
+            })
+            .map(|(_, d)| (&d.addr[..], d.prefixlen)),
+        (&dst_key.addr[..], dst_key.prefixlen),
+    );
+    check_lpm_nesting("Destination", format!("{:?}", dst_key), dst_depth)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2660,6 +2941,37 @@ mod tests {
             mode: mode.to_string(),
             direction: direction.to_string(),
         }
+    }
+
+    /// Register `params` (which must carry an id) as a scheduled rule outside
+    /// its window: in the registry, but not in the BPF maps.
+    fn register_inactive_scheduled(service: &mut PolicyService, mut params: AddRuleParams) {
+        let schedule = RuleScheduleParams {
+            windows: vec![WeeklyWindowParams {
+                start: WeeklyTimePointParams {
+                    day_of_week: 1,
+                    hour: 9,
+                    minute: 0,
+                },
+                end: WeeklyTimePointParams {
+                    day_of_week: 1,
+                    hour: 17,
+                    minute: 0,
+                },
+            }],
+            timezone: "UTC".to_string(),
+        };
+        params.schedule = Some(schedule.clone());
+        service.rule_registry.register(ManagedRule {
+            rule_id: params.id.expect("rule id"),
+            direction: params.direction,
+            params,
+            lifecycle: RuleLifecycleKind::Scheduled {
+                schedule: schedule.to_rule_schedule(),
+            },
+            state: RuleState::Inactive,
+            delay_key: None,
+        });
     }
 
     mod status {
@@ -4345,6 +4657,75 @@ mod tests {
             (src, dst, rule)
         }
 
+        /// Mock for the inactive-duplicate tests: nothing installed; expects
+        /// `installs` rule installs.
+        fn dup_inactive_mock(installs: usize) -> PolicyService {
+            let mut mock = create_mock_with_loaded_programs();
+            mock.expect_get_attached_interfaces()
+                .returning(|| vec![iface_attachment("eth0", 2, "native", "ingress")]);
+            mock.expect_list_policy_rules_v4().returning(|_| Ok(vec![]));
+            mock.expect_list_policy_rules_v6().returning(|_| Ok(vec![]));
+            mock.expect_add_policy_rule_v4()
+                .times(installs)
+                .returning(|_, _, _, _| Ok(()));
+            mock.expect_add_mac_rule().returning(|_, _, _| Ok(()));
+            PolicyService::new(Box::new(mock))
+        }
+
+        #[test]
+        fn test_add_duplicate_of_inactive_scheduled_rule_rejected() {
+            let mut service = dup_inactive_mock(0);
+            register_inactive_scheduled(&mut service, dup_test_params(111));
+
+            // Host bits and SNI case differ only cosmetically: still identical.
+            let mut a = dup_test_params(111);
+            a.sni = Some("*.Example.com".into());
+            let mut service2 = dup_inactive_mock(0);
+            register_inactive_scheduled(&mut service2, a);
+
+            let msg = service
+                .add_rule(dup_test_params(222))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                msg.contains("identical match criteria") && msg.contains("111"),
+                "expected duplicate error, got: {msg}"
+            );
+
+            let mut b = dup_test_params(222);
+            b.src = Some("192.168.1.77/24".into());
+            b.sni = Some("*.example.com".into());
+            let msg = service2.add_rule(b).unwrap_err().to_string();
+            assert!(msg.contains("111"), "expected duplicate error, got: {msg}");
+        }
+
+        #[test]
+        fn test_add_rule_differing_from_inactive_scheduled_rule_accepted() {
+            let mut service = dup_inactive_mock(3);
+            register_inactive_scheduled(&mut service, dup_test_params(111));
+
+            let mut p = dup_test_params(222);
+            p.dport = 443;
+            service.add_rule(p).unwrap();
+
+            let mut p = dup_test_params(223);
+            p.ifindex = 3;
+            service.add_rule(p).unwrap();
+
+            let mut p = dup_test_params(224);
+            p.src_mac = Some([2, 0, 0, 0, 0, 1]);
+            service.add_rule(p).unwrap();
+        }
+
+        #[test]
+        fn test_scheduled_rule_activation_not_its_own_duplicate() {
+            // The scheduler re-adds an inactive rule with its own id when its
+            // window opens; it must not collide with its registry entry.
+            let mut service = dup_inactive_mock(1);
+            register_inactive_scheduled(&mut service, dup_test_params(111));
+            service.add_rule_inner(dup_test_params(111)).unwrap();
+        }
+
         #[test]
         fn test_add_duplicate_rule_rejected() {
             let mut mock = create_mock_with_loaded_programs();
@@ -4629,6 +5010,271 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("Invalid source CIDR"));
+        }
+    }
+
+    mod lpm_nesting {
+        use super::*;
+        use std::net::Ipv6Addr;
+
+        #[test]
+        fn rust_constant_matches_bpf_header() {
+            let header = include_str!("../bpf/include/policy_common.h");
+            let line = header
+                .lines()
+                .find(|l| l.starts_with("#define MAX_LPM_ANCESTORS "))
+                .expect("MAX_LPM_ANCESTORS in policy_common.h");
+            let value: usize = line.split_whitespace().nth(2).unwrap().parse().unwrap();
+            assert_eq!(value, MAX_LPM_ANCESTORS);
+        }
+
+        fn v4(s: &str) -> ([u8; 4], u32) {
+            let n: ipnetwork::Ipv4Network = s.parse().unwrap();
+            (n.network().octets(), n.prefix() as u32)
+        }
+
+        fn depth_v4(existing: &[&str], new: &str) -> usize {
+            let ex: Vec<_> = existing.iter().map(|s| v4(s)).collect();
+            let n = v4(new);
+            lpm_nesting_depth(ex.iter().map(|(a, l)| (&a[..], *l)), (&n.0[..], n.1))
+        }
+
+        #[test]
+        fn depth_counts_ancestors_and_descendants() {
+            assert_eq!(depth_v4(&[], "10.0.0.0/8"), 1);
+            // Ancestors of the new prefix.
+            assert_eq!(depth_v4(&["0.0.0.0/0", "10.0.0.0/8"], "10.1.0.0/16"), 3);
+            // Descendants: the deepest chain below the new prefix counts.
+            assert_eq!(
+                depth_v4(&["10.1.2.0/24", "10.1.2.3/32", "10.9.0.0/16"], "10.0.0.0/8"),
+                3
+            );
+            // Inserted in the middle of a chain.
+            assert_eq!(depth_v4(&["0.0.0.0/0", "10.1.2.3/32"], "10.1.0.0/16"), 3);
+            // Siblings and unrelated prefixes don't stack.
+            assert_eq!(
+                depth_v4(
+                    &["10.1.0.0/16", "10.2.0.0/16", "192.168.0.0/16"],
+                    "10.3.0.0/16"
+                ),
+                1
+            );
+            // Duplicates (several rules on one prefix) count once.
+            assert_eq!(
+                depth_v4(&["0.0.0.0/0", "0.0.0.0/0", "10.0.0.0/8"], "10.0.0.0/8"),
+                2
+            );
+            // Non-byte-aligned prefixes.
+            assert_eq!(depth_v4(&["10.0.0.0/9"], "10.128.0.0/9"), 1);
+            assert_eq!(depth_v4(&["10.0.0.0/9", "10.0.0.0/7"], "10.64.0.0/10"), 3);
+        }
+
+        #[test]
+        fn depth_v6() {
+            let p = |s: &str| {
+                let n: ipnetwork::Ipv6Network = s.parse().unwrap();
+                (n.network().octets(), n.prefix() as u32)
+            };
+            let ex = [p("::/0"), p("2001:db8::/32"), p("2001:db8:1::/48")];
+            let n = p("2001:db8:1:2::/64");
+            assert_eq!(
+                lpm_nesting_depth(ex.iter().map(|(a, l)| (&a[..], *l)), (&n.0[..], n.1)),
+                4
+            );
+        }
+
+        /// Seven nested src prefixes around 10.1.2.3 on ifindex 2: /0 /8 /16 /20 /24 /28 /32.
+        const NESTED: [&str; 7] = [
+            "0.0.0.0/0",
+            "10.0.0.0/8",
+            "10.1.0.0/16",
+            "10.1.0.0/20",
+            "10.1.2.0/24",
+            "10.1.2.0/28",
+            "10.1.2.3/32",
+        ];
+
+        fn installed_src_v4(
+            prefixes: &[&str],
+            ifindex: u32,
+        ) -> Vec<(SrcLpmKeyV4, LpmKeyV4, L4Rule)> {
+            prefixes
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let (a, l) = v4(s);
+                    (
+                        SrcLpmKeyV4::new(ifindex, Ipv4Addr::from(a), l as u8),
+                        LpmKeyV4::any(),
+                        L4Rule {
+                            rule_id: 100 + i as u64,
+                            num_actions: 1,
+                            ..L4Rule::default()
+                        },
+                    )
+                })
+                .collect()
+        }
+
+        fn params(ifindex: u32, src: &str, dst: &str) -> AddRuleParams {
+            AddRuleParams {
+                ifindex,
+                direction: Direction::Ingress,
+                id: Some(999),
+                src: Some(src.to_string()),
+                dst: Some(dst.to_string()),
+                sport: 0,
+                dport: 0,
+                protocol: "any".to_string(),
+                actions: vec![(PolicyAction::Drop, 0, ActionParams::None)],
+                sni: None,
+                quic_version: 0,
+                src_mac: None,
+                dst_mac: None,
+                expires_after_secs: None,
+                schedule: None,
+            }
+        }
+
+        fn service_with(
+            installed: Vec<(SrcLpmKeyV4, LpmKeyV4, L4Rule)>,
+            expect_add: usize,
+        ) -> PolicyService {
+            let mut mock = create_mock_with_loaded_programs();
+            mock.expect_get_attached_interfaces()
+                .returning(|| vec![iface_attachment("eth0", 2, "native", "ingress")]);
+            mock.expect_list_policy_rules_v4()
+                .returning(move |_| Ok(installed.clone()));
+            mock.expect_list_policy_rules_v6().returning(|_| Ok(vec![]));
+            mock.expect_add_policy_rule_v4()
+                .times(expect_add)
+                .returning(|_, _, _, _| Ok(()));
+            PolicyService::new(Box::new(mock))
+        }
+
+        #[test]
+        fn src_nesting_beyond_walk_depth_rejected() {
+            // Six installed (/0 .. /28); adding the /32 makes seven, so a
+            // packet from 10.1.2.3 would never reach the /0.
+            let mut service = service_with(installed_src_v4(&NESTED[..6], 2), 0);
+            let err = service
+                .add_rule(params(2, NESTED[6], "0.0.0.0/0"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Source prefix") && err.contains("max 6"),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn src_nesting_rejected_when_inserted_mid_chain() {
+            let installed: Vec<&str> = NESTED
+                .iter()
+                .copied()
+                .filter(|s| *s != "10.1.0.0/20")
+                .collect();
+            let mut service = service_with(installed_src_v4(&installed, 2), 0);
+            assert!(service
+                .add_rule(params(2, "10.1.0.0/20", "0.0.0.0/0"))
+                .is_err());
+        }
+
+        #[test]
+        fn src_nesting_at_walk_depth_accepted() {
+            let mut service = service_with(installed_src_v4(&NESTED[..5], 2), 1);
+            service.add_rule(params(2, NESTED[5], "0.0.0.0/0")).unwrap();
+        }
+
+        #[test]
+        fn inactive_scheduled_rule_counts_towards_nesting() {
+            // Five installed (/0 .. /24) plus a scheduled /28 that is outside
+            // its window (no map entries).  Installing the /32 now would leave
+            // the /28 unable to activate later, so it is refused.
+            let mut service = service_with(installed_src_v4(&NESTED[..5], 2), 0);
+            let mut sched = params(2, NESTED[5], "0.0.0.0/0");
+            sched.id = Some(555);
+            register_inactive_scheduled(&mut service, sched);
+
+            let err = service
+                .add_rule(params(2, NESTED[6], "0.0.0.0/0"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Source prefix"), "{err}");
+        }
+
+        #[test]
+        fn src_nesting_is_per_interface() {
+            // The same six prefixes on another interface don't count.
+            let mut service = service_with(installed_src_v4(&NESTED[..6], 3), 1);
+            service.add_rule(params(2, NESTED[6], "0.0.0.0/0")).unwrap();
+        }
+
+        #[test]
+        fn dst_nesting_beyond_walk_depth_rejected() {
+            // Six nested dst prefixes under one src group.
+            let src = SrcLpmKeyV4::new(2, Ipv4Addr::new(192, 168, 0, 0), 16);
+            let installed: Vec<_> = NESTED[..6]
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let (a, l) = v4(s);
+                    (
+                        src,
+                        LpmKeyV4::new(Ipv4Addr::from(a), l as u8),
+                        L4Rule {
+                            rule_id: 100 + i as u64,
+                            num_actions: 1,
+                            ..L4Rule::default()
+                        },
+                    )
+                })
+                .collect();
+            let mut service = service_with(installed.clone(), 0);
+            let err = service
+                .add_rule(params(2, "192.168.0.0/16", NESTED[6]))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Destination prefix"), "{err}");
+
+            // Under a different src group the same dst is only one deep.
+            let mut service = service_with(installed, 1);
+            service
+                .add_rule(params(2, "192.168.1.0/24", NESTED[6]))
+                .unwrap();
+        }
+
+        #[test]
+        fn src_nesting_beyond_walk_depth_rejected_v6() {
+            let mut mock = create_mock_with_loaded_programs();
+            mock.expect_get_attached_interfaces()
+                .returning(|| vec![iface_attachment("eth0", 2, "native", "ingress")]);
+            mock.expect_list_policy_rules_v4().returning(|_| Ok(vec![]));
+            let base: Ipv6Addr = "2001:db8:1:2:3:4:5:6".parse().unwrap();
+            let installed: Vec<_> = [0u8, 16, 32, 48, 64, 96]
+                .iter()
+                .map(|l| {
+                    let n = ipnetwork::Ipv6Network::new(base, *l).unwrap();
+                    (
+                        SrcLpmKeyV6::new(2, n.network(), *l),
+                        LpmKeyV6::any(),
+                        L4Rule {
+                            rule_id: 100 + *l as u64,
+                            num_actions: 1,
+                            ..L4Rule::default()
+                        },
+                    )
+                })
+                .collect();
+            mock.expect_list_policy_rules_v6()
+                .returning(move |_| Ok(installed.clone()));
+            mock.expect_add_policy_rule_v6().times(0);
+            let mut service = PolicyService::new(Box::new(mock));
+            let err = service
+                .add_rule(params(2, "2001:db8:1:2:3:4:5:6/128", "::/0"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Source prefix"), "{err}");
         }
     }
 
@@ -5168,6 +5814,51 @@ mod tests {
                 next.is_some(),
                 "should schedule next transition (17:00 close)"
             );
+        }
+
+        #[test]
+        fn test_scheduled_rule_without_id_activates_under_registry_id() {
+            // An id-less scheduled rule gets its id at add time; activation must
+            // re-install it under that same id, or deactivation (which deletes
+            // by the registry id) would leave it installed.
+            let ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+            let cap = ids.clone();
+            let mut mock = MockBpfOperations::new();
+            mock.expect_load_programs().returning(|| Ok(()));
+            #[cfg(feature = "suricata")]
+            mock.expect_get_inspect_config()
+                .returning(|_| Ok(InspectConfig::default()));
+            mock.expect_get_attached_interfaces()
+                .returning(|| vec![iface_attachment("eth0", 2, "native", "ingress")]);
+            mock.expect_add_policy_rule_v4()
+                .times(2)
+                .returning(move |_, _, rule, _| {
+                    cap.lock().unwrap().push(rule.rule_id);
+                    Ok(())
+                });
+            mock.expect_flush_sni_rules().returning(|_| Ok(()));
+            mock.expect_flush_mac_rules().returning(|_| Ok(()));
+            mock.expect_list_policy_rules_v4().returning(|_| Ok(vec![]));
+            mock.expect_list_policy_rules_v6().returning(|_| Ok(vec![]));
+            expect_verdict_flush(&mut mock);
+
+            let now = Utc.with_ymd_and_hms(2024, 1, 8, 8, 0, 0).unwrap();
+            let mut service =
+                PolicyService::new(Box::new(mock)).with_clock(Box::new(MockClock { now }));
+            let mut params = pass_rule_params();
+            params.expires_after_secs = None;
+            params.schedule = Some(mon_9_to_17());
+            assert!(params.id.is_none());
+            service.add_rule(params).unwrap();
+            let rule_id = service.list_managed_rules()[0].rule_id;
+
+            service.clock = Box::new(MockClock {
+                now: Utc.with_ymd_and_hms(2024, 1, 8, 9, 0, 0).unwrap(),
+            });
+            service.handle_timer_expiry(rule_id);
+
+            assert_eq!(service.list_managed_rules()[0].state, RuleState::Active);
+            assert_eq!(*ids.lock().unwrap(), vec![rule_id, rule_id]);
         }
 
         // ── delete_rule cleans up registry ────────────────────────────────────

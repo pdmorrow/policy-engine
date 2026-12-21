@@ -174,9 +174,20 @@ src_lpm_v4  (LPM_TRIE)
                                                   }
 ```
 
-Both levels use ancestor walking (up to `MAX_LPM_ANCESTORS = 8`), so a packet
+Both levels use ancestor walking (up to `MAX_LPM_ANCESTORS = 6`), so a packet
 from `10.1.2.3` will match rules for `10.1.2.0/24`, `10.1.0.0/16`,
 `10.0.0.0/8`, and `0.0.0.0/0` in order of specificity.
+
+The walk visits at most six nested prefixes per level: the source prefixes on
+one interface, and the destination prefixes within one source prefix. A packet
+covered by more would never reach the broadest of them, so adding a rule that
+would nest a seventh prefix (anywhere in the chain, not only at the bottom) is
+refused with a `Source prefix …` or `Destination prefix … would be nested 7
+deep (max 6)` error. Sibling prefixes don't count against each other; only
+prefixes that contain one another do.
+Scheduled rules outside their window count too, although they hold no map
+entries until the window opens, so a rule is never accepted that would later
+stop a scheduled one from activating.
 
 The walk stops at the most specific (source, destination) entry holding a rule
 that matches on everything decidable there — protocol, ports, QUIC version and
@@ -198,7 +209,7 @@ aggressively-unrolled rule scan loops.
 | `MAX_SRC_GROUPS` | 4096 | Level-1 source prefix groups |
 | `MAX_DST_ENTRIES_PER_GROUP` | 512 | Destination prefixes per source group |
 | `MAX_L4_RULES` | 8 | L4 rules per destination prefix |
-| `MAX_LPM_ANCESTORS` | 8 | Ancestor walk depth |
+| `MAX_LPM_ANCESTORS` | 6 | Ancestor walk depth (nested prefixes per level; deeper rules are refused) |
 | `MAX_ACTIONS_PER_RULE` | 4 | Actions per rule |
 | `MAX_FLOW_VERDICTS` | 65536 | Verdict cache entries (per direction) |
 | `MAX_FLOWS_TO_INSPECT` | 65536 | Flows queued for Suricata |
