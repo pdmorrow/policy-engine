@@ -25,6 +25,8 @@
  * one struct because a bare __u8 * argument only grants 1 byte of access.
  * The MAC sidecar lookup is skipped for (the usual) rules without MAC
  * criteria.
+ *
+ * Returns RULE_MATCHES and/or RULE_PER_PACKET (see rule_per_packet).
  */
 __noinline int xdp_lookup_rule_matches(const struct flow_key *key,
                                        const struct l4_rule *rule,
@@ -34,11 +36,14 @@ __noinline int xdp_lookup_rule_matches(const struct flow_key *key,
     return 0;
   if (skip_sni && rule->sni_match_type != SNI_MATCH_NONE)
     return 0;
-  if (!match_l4(key, rule) ||
-      !match_quic_version(key->flags, rule->quic_version))
+  if (!match_l4(key, rule))
     return 0;
-  return !rule->mac_match_flags ||
-         check_mac_rule_xdp(macs->src, macs->dst, rule->mac_match_flags, rule->rule_id);
+  int quic_ok = match_quic_version(key->flags, rule->quic_version);
+  int ret = rule_per_packet(1, quic_ok, rule->mac_match_flags) ? RULE_PER_PACKET : 0;
+  if (quic_ok && (!rule->mac_match_flags ||
+                  check_mac_rule_xdp(macs->src, macs->dst, rule->mac_match_flags, rule->rule_id)))
+    ret |= RULE_MATCHES;
+  return ret;
 }
 
 /*
@@ -54,10 +59,18 @@ __noinline int xdp_lookup_rule_matches(const struct flow_key *key,
  * NULL if none match — the caller then applies the interface default action.
  * The caller scans all rules[] entries (not just the first) to collect non-SNI
  * rules for immediate execution and SNI rules for the chained tail-call path.
+ *
+ * *per_packet is set if any rule the walk checked depends on per-packet state
+ * (rule_per_packet), e.g. a more specific entry it fell through because a
+ * rule there failed on MAC or QUIC version.  The result, the default action
+ * included, must then not be cached.  The walk stops at the returned entry's
+ * first matching rule, so the caller checks the rest of that entry itself.
  */
 static __always_inline struct dst_lpm_value *
 lookup_policy_v2(const struct flow_key *key, __u32 ifindex,
-                 const struct pkt_macs *macs, __u32 skip_sni) {
+                 const struct pkt_macs *macs, __u32 skip_sni,
+                 __u8 *per_packet) {
+  int pp = 0;
   if (key->af == AF_INET) {
     __u32 src_qplen = 32;
 
@@ -91,11 +104,16 @@ lookup_policy_v2(const struct flow_key *key, __u32 ifindex,
            * Return the whole dst_lpm_value; the caller scans all rules[]. */
           __u8 any_match = 0;
           for (int r = 0; r < MAX_L4_RULES; r++) {
-            if (!any_match && (__u8)r < cnt && xdp_lookup_rule_matches(key, &dv->rules[r], macs, skip_sni))
-              any_match = 1;
+            if (!any_match && (__u8)r < cnt) {
+              int m = xdp_lookup_rule_matches(key, &dv->rules[r], macs, skip_sni);
+              any_match = m & RULE_MATCHES;
+              pp |= m;
+            }
           }
-          if (any_match)
+          if (any_match) {
+            *per_packet = (pp & RULE_PER_PACKET) != 0;
             return dv;
+          }
 
           if (dv_prefixlen == 0)
             break;
@@ -140,11 +158,16 @@ lookup_policy_v2(const struct flow_key *key, __u32 ifindex,
 
           __u8 any_match = 0;
           for (int r = 0; r < MAX_L4_RULES; r++) {
-            if (!any_match && (__u8)r < cnt && xdp_lookup_rule_matches(key, &dv->rules[r], macs, skip_sni))
-              any_match = 1;
+            if (!any_match && (__u8)r < cnt) {
+              int m = xdp_lookup_rule_matches(key, &dv->rules[r], macs, skip_sni);
+              any_match = m & RULE_MATCHES;
+              pp |= m;
+            }
           }
-          if (any_match)
+          if (any_match) {
+            *per_packet = (pp & RULE_PER_PACKET) != 0;
             return dv;
+          }
 
           if (dv_prefixlen == 0)
             break;
@@ -158,6 +181,7 @@ lookup_policy_v2(const struct flow_key *key, __u32 ifindex,
     }
   }
 
+  *per_packet = (pp & RULE_PER_PACKET) != 0;
   return NULL;
 }
 
@@ -198,7 +222,8 @@ __noinline __u32 xdp_sni_fallback(const struct flow_key *key, __u32 ifindex,
     return ACTION_PASS;
   *rule_id_out = 0;
 
-  struct dst_lpm_value *dv = lookup_policy_v2(key, ifindex, macs, 1);
+  __u8 per_packet;
+  struct dst_lpm_value *dv = lookup_policy_v2(key, ifindex, macs, 1, &per_packet);
   if (!dv)
     return default_action_lookup(&default_action, ifindex) == ACTION_DROP
                ? ACTION_DROP
@@ -211,7 +236,7 @@ __noinline __u32 xdp_sni_fallback(const struct flow_key *key, __u32 ifindex,
   __u64 rule_id = 0;
   for (int r = 0; r < MAX_L4_RULES; r++) {
     if (action != ACTION_DROP && (__u8)r < cnt &&
-        xdp_lookup_rule_matches(key, &dv->rules[r], macs, 1)) {
+        (xdp_lookup_rule_matches(key, &dv->rules[r], macs, 1) & RULE_MATCHES)) {
       if (!rule_id)
         rule_id = dv->rules[r].rule_id;
       if (xdp_rule_drops(&dv->rules[r])) {

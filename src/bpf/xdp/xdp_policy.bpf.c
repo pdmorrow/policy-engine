@@ -995,8 +995,11 @@ xdp_apply_l4_rules(struct xdp_md *ctx, struct global_stats *stats,
   for (int r = 0; r < MAX_L4_RULES; r++) {
     if (!dropped && (__u8)r < cnt) {
       struct l4_rule *rule = &policy->rules[r];
-      if (match_l4(flow_key, rule) &&
-          match_quic_version(flow_key->flags, rule->quic_version) &&
+      int l4_ok = match_l4(flow_key, rule);
+      int quic_ok = match_quic_version(flow_key->flags, rule->quic_version);
+      if (rule_per_packet(l4_ok, quic_ok, rule->mac_match_flags))
+        *cacheable = 0;
+      if (l4_ok && quic_ok &&
           check_mac_rule_xdp(pkt_src_mac, pkt_dst_mac, rule->mac_match_flags,
                              rule->rule_id)) {
         if (rule->sni_match_type == SNI_MATCH_NONE) {
@@ -1190,7 +1193,9 @@ int xdp_policy_main(struct xdp_md *ctx) {
   struct pkt_macs macs;
   __builtin_memcpy(macs.src, pkt_src_mac, sizeof(macs.src));
   __builtin_memcpy(macs.dst, pkt_dst_mac, sizeof(macs.dst));
-  policy = lookup_policy_v2(&flow_key, ctx->ingress_ifindex, &macs, 0);
+  __u8 per_packet = 0;
+  policy = lookup_policy_v2(&flow_key, ctx->ingress_ifindex, &macs, 0,
+                            &per_packet);
 
   if (policy) {
     /* Update rule match counter */
@@ -1212,8 +1217,10 @@ int xdp_policy_main(struct xdp_md *ctx) {
     meta->sni_count = 0;
 
     /* Cleared by xdp_apply_l4_rules if any matched rule carries a LOG / INSPECT
-     * / TAIL_CALL action; gates the policy verdict seed below. */
-    __u8 cacheable = 1;
+     * / TAIL_CALL action, or whose
+     * match depends on per-packet state (rule_per_packet); gates the policy
+     * verdict seed below. */
+    __u8 cacheable = !per_packet;
     __u32 final_verdict = xdp_apply_l4_rules(
         ctx, stats, policy, &flow_key, now_ns, pkt_len, pkt_src_mac,
         pkt_dst_mac, meta, &fc_rule_id, &cacheable);
@@ -1259,10 +1266,13 @@ int xdp_policy_main(struct xdp_md *ctx) {
     update_action_stats(stats, action);
 
     /* Seed the default verdict (rule_id 0) so unmatched flows also skip the LPM
-     * walk on subsequent packets.  Flushed on any rule change. */
-    xdp_policy_write_verdict(&flow_key,
-                             action == ACTION_DROP ? ACTION_DROP : ACTION_PASS,
-                             0, now_ns, ctx->ingress_ifindex);
+     * walk on subsequent packets.  Flushed on any rule change.  Not when the
+     * walk fell through a rule on MAC / QUIC version: another packet on this
+     * 5-tuple may match it. */
+    if (!per_packet)
+      xdp_policy_write_verdict(&flow_key,
+                               action == ACTION_DROP ? ACTION_DROP : ACTION_PASS,
+                               0, now_ns, ctx->ingress_ifindex);
 
     /* Return appropriate XDP verdict */
     switch (action) {
