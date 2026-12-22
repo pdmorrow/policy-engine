@@ -148,6 +148,7 @@ impl NodeManagementService for NodeManagementServiceImpl {
 /// Free function so it can be unit-tested without spinning up a tonic server.
 /// Pulls the authenticated `node_id` from the peer cert's CN, verifies the
 /// CSR's subject CN matches, and delegates to [`NodeRegistry::renew_cert`].
+#[allow(clippy::result_large_err)] // Status is tonic's error type; same as the RPC handlers.
 async fn renew_client_cert_impl(
     registry: &Arc<NodeRegistry>,
     request: Request<RenewClientCertRequest>,
