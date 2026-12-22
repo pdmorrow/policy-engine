@@ -247,7 +247,16 @@ fn init_policy_service(
 fn build_auth_provider() -> Arc<dyn AuthProvider> {
     match std::env::var("POLICY_ENGINE_API_TOKEN").ok() {
         Some(token) => {
-            info!("Bearer token authentication enabled");
+            if token.is_empty() {
+                // Fail closed: an empty token authorizes nothing, rather than
+                // matching an empty `Authorization: Bearer ` header.
+                log::warn!(
+                    "POLICY_ENGINE_API_TOKEN is set but empty — every authenticated \
+                     endpoint will return 401 until a token is configured"
+                );
+            } else {
+                info!("Bearer token authentication enabled");
+            }
             Arc::new(BearerTokenAuth::new(token))
         }
         None => {
@@ -646,9 +655,12 @@ pub async fn run_server(config: ServerConfig) -> std::io::Result<()> {
     let actix_workers = config.affinity.actix_workers;
 
     let server = HttpServer::new(move || {
+        // `.wrap()` order: the last-registered middleware runs first, so CORS
+        // is outermost. Preflights (OPTIONS, no Authorization header) are
+        // answered by CORS before auth sees them, and 401s carry CORS headers.
         let mut app = App::new()
-            .wrap(build_cors())
             .wrap(actix_web::middleware::from_fn(auth_middleware))
+            .wrap(build_cors())
             .app_data(web::Data::new(schema.clone()))
             .app_data(web::Data::new(event_tx.clone()))
             .app_data(web::Data::new(rule_event_tx.clone()))
@@ -952,5 +964,66 @@ mod tests {
             "expected HTML content-type, got: {}",
             ct
         );
+    }
+}
+
+#[cfg(test)]
+mod cors_auth_order_tests {
+    use super::*;
+    use actix_web::{test as actix_test, HttpResponse};
+
+    async fn ok_handler() -> HttpResponse {
+        HttpResponse::Ok().body("ok")
+    }
+
+    // Mirrors the middleware order in `run_server`: auth wrapped first, CORS
+    // last (outermost).
+    macro_rules! app {
+        () => {
+            actix_test::init_service(
+                App::new()
+                    .wrap(actix_web::middleware::from_fn(auth_middleware))
+                    .wrap(build_cors())
+                    .app_data(web::Data::new(
+                        Arc::new(BearerTokenAuth::new("secret123")) as Arc<dyn AuthProvider>
+                    ))
+                    .route("/graphql", web::post().to(ok_handler)),
+            )
+            .await
+        };
+    }
+
+    #[actix_web::test]
+    async fn preflight_is_answered_without_token() {
+        let app = app!();
+        let req = actix_test::TestRequest::default()
+            .method(actix_web::http::Method::OPTIONS)
+            .uri("/graphql")
+            .insert_header(("Origin", "http://ui.example"))
+            .insert_header(("Access-Control-Request-Method", "POST"))
+            .insert_header((
+                "Access-Control-Request-Headers",
+                "authorization, content-type",
+            ))
+            .to_request();
+        let resp = actix_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200);
+        assert!(resp
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
+
+    #[actix_web::test]
+    async fn unauthorized_response_carries_cors_headers() {
+        let app = app!();
+        let req = actix_test::TestRequest::post()
+            .uri("/graphql")
+            .insert_header(("Origin", "http://ui.example"))
+            .to_request();
+        let resp = actix_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 401);
+        assert!(resp
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
     }
 }
