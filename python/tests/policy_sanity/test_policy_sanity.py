@@ -1961,10 +1961,12 @@ class TestTrafficMatchingNegative:
         client = nodes["client"]
         rule_id = 770004  # Unique ID for this test
 
-        # Add a drop rule for IPv4 network
+        # Add a drop rule for an IPv4 network. TEST-NET-1 is disjoint from the
+        # lab subnet (10.1.1.0/24), so no stray IPv4 traffic from the client can
+        # match it: a non-zero count can only come from the IPv6 pings.
         options = AddRuleOptions(
             interface=attached_ingress,
-            src="10.0.0.0/8",
+            src="192.0.2.0/24",
             protocol="icmp",
             actions=[("drop", 0)],
             rule_id=rule_id,
@@ -2011,10 +2013,14 @@ class TestTrafficMatchingNegative:
         client = nodes["client"]
         rule_id = 770005  # Unique ID for this test
 
-        # Add a drop rule for IPv6 network
+        # Add a drop rule for an IPv6 network. "icmp" on an IPv6 rule is stored
+        # as ICMPv6, so the prefix must be disjoint from the lab subnet
+        # (2001:db8:1::/64): otherwise the client's Neighbour Discovery (NUD
+        # probes left over from earlier IPv6 tests) matches the rule and the
+        # count is non-zero without any IPv4 packet being involved.
         options = AddRuleOptions(
             interface=attached_ingress,
-            src="2001:db8::/32",
+            src="2001:db8:ffff::/48",
             dst="::/0",
             protocol="icmp",
             actions=[("drop", 0)],
