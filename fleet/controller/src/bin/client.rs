@@ -837,7 +837,7 @@ fn print_table_verdicts(direction: &str, entries: &[NodeFlowVerdict]) {
         "{:<24} {:<24} {:<6} {:<6} {:<8} {:<12} BYTES",
         "SOURCE", "DESTINATION", "PROTO", "ACTION", "STATE", "PACKETS"
     );
-    println!("{}", &"-".repeat(100));
+    println!("{}", "-".repeat(100));
 
     for e in entries {
         let src = format!("{}:{}", e.src_ip, e.src_port);
@@ -1063,7 +1063,7 @@ fn print_table_nodes(nodes: &[Node]) {
         "{:<65} {:<14} {:<20} {:<8} LAST-SEEN",
         "ID", "STATUS", "HOSTNAME", "TPM"
     );
-    println!("{}", &"-".repeat(120));
+    println!("{}", "-".repeat(120));
 
     for n in nodes {
         let status = n.status.as_deref().unwrap_or("?");
@@ -1119,7 +1119,7 @@ fn print_table_rules(rules: &[Rule]) {
         "{:<22} {:<20} {:<10} {:<26} CRITERIA",
         "ID", "INTERFACE", "DIRECTION", "ACTIONS"
     );
-    println!("{}", &"-".repeat(140));
+    println!("{}", "-".repeat(140));
 
     for r in rules {
         let iface = r.interface_name.as_deref().unwrap_or("?");
@@ -1145,7 +1145,7 @@ fn print_table_interfaces(ifaces: &[NodeInterface]) {
         "{:<20} {:<14} {:<6} {:<5} {:<5} {:<5} {:<7} {:<8} {:<8} TAG",
         "NODE-ID", "NAME", "STATE", "XDP", "TC", "FIB", "URPF", "INGRESS", "EGRESS"
     );
-    println!("{}", &"-".repeat(120));
+    println!("{}", "-".repeat(120));
 
     for i in ifaces {
         let short_id = &i.node_id[..i.node_id.len().min(18)];
@@ -1174,7 +1174,7 @@ fn print_table_pending(gens: &[PendingGeneration]) {
         "{:<38} {:<38} {:<20} ISSUED-AT",
         "GENERATION-ID", "NODE-ID", "OP"
     );
-    println!("{}", &"-".repeat(120));
+    println!("{}", "-".repeat(120));
 
     for g in gens {
         let gen_id = g.generation_id.as_deref().unwrap_or("?");
@@ -1195,7 +1195,7 @@ fn print_table_audit(entries: &[AuditEntry]) {
         "{:<6} {:<28} {:<10} {:<26} {:<16} DETAIL",
         "ID", "TIMESTAMP", "OPERATOR", "ACTION", "NODE"
     );
-    println!("{}", &"-".repeat(120));
+    println!("{}", "-".repeat(120));
 
     for e in entries {
         let id = e.id.map(|i| i.to_string()).unwrap_or_default();

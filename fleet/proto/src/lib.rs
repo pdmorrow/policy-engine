@@ -15,6 +15,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_MANAGEMENT_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Generated gRPC types and service stubs.
+// tonic's generated RPC signatures return `tonic::Status`, which we cannot box.
+#[allow(clippy::result_large_err)]
 pub mod controller {
     tonic::include_proto!("controller.v1");
 }

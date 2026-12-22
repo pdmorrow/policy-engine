@@ -612,7 +612,7 @@ impl ControllerStore for SqliteControllerStore {
 
         let mut summary = DiffSummary::default();
 
-        for (id, _) in existing.iter() {
+        for id in existing.keys() {
             if !new_ids.contains(id.as_str()) {
                 sqlx::query("DELETE FROM rules WHERE id = ?")
                     .bind(id)
