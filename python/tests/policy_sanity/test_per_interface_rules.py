@@ -40,6 +40,44 @@ def _get_default_action_via_gql(policy_client, interface: str, direction: str) -
     return policy_client.get_default_action(interface, direction)
 
 
+# The BPF default-action maps used to be ARRAYs indexed by ifindex % 16, so
+# an interface 16 ifindexes away overwrote a sibling's default.  The aliasing
+# tests below build exactly that collision.
+_OLD_DEFAULT_ACTION_SLOTS = 16
+_ALIAS_IFACE = "pe-alias0"
+
+
+@pytest.fixture
+def aliased_dummy(nodes, server_interface):
+    """
+    Create a dummy interface on the server whose ifindex is congruent to the
+    data interface's modulo the old default-action slot count, i.e. one that
+    would have shared its BPF slot.  Yields the dummy's name.
+    """
+    server = nodes["server"]
+    base = int(
+        server.ssh_command(
+            f"cat /sys/class/net/{server_interface.if_name}/ifindex"
+        ).strip()
+    )
+    server.ssh_command(f"sudo ip link del {_ALIAS_IFACE} 2>/dev/null || true")
+    created = None
+    for k in range(1, 16):
+        index = base + k * _OLD_DEFAULT_ACTION_SLOTS
+        out = server.ssh_command(
+            f"sudo ip link add {_ALIAS_IFACE} index {index} type dummy "
+            f"&& echo ok || true"
+        )
+        if "ok" in out:
+            created = index
+            break
+    if created is None:
+        pytest.fail(f"could not create a dummy aliasing ifindex {base}")
+    logger.info(f"{_ALIAS_IFACE} ifindex {created} aliases {base}")
+    yield _ALIAS_IFACE
+    server.ssh_command(f"sudo ip link del {_ALIAS_IFACE} 2>/dev/null || true")
+
+
 # ---------------------------------------------------------------------------
 # CRUD: interface field in rule listings
 # ---------------------------------------------------------------------------
@@ -361,6 +399,87 @@ class TestPerInterfaceDefaultAction:
             )
             assert drops_delta >= packets_to_send, (
                 f"Expected at least {packets_to_send} drops, got {drops_delta}"
+            )
+        finally:
+            policy_client.set_default_action(
+                PolicyAction.PASS, direction="egress", interface=attached_egress
+            )
+
+    def test_ingress_default_drop_survives_aliased_ifindex(
+        self,
+        nodes,
+        policy_client,
+        attached_ingress,
+        clean_ingress_rules,
+        aliased_dummy,
+        client_interface,
+        server_ip_v4,
+        nmap_installed,
+    ):
+        """
+        Setting a default on an interface whose ifindex aliases the attached
+        one (mod 16) must not displace the attached interface's DROP.
+        """
+        client = nodes["client"]
+
+        result = policy_client.set_default_action(
+            PolicyAction.DROP, direction="ingress", interface=attached_ingress
+        )
+        assert result.success, f"set_default_action failed: {result.message}"
+        try:
+            result = policy_client.set_default_action(
+                PolicyAction.PASS, direction="ingress", interface=aliased_dummy
+            )
+            assert result.success, f"set_default_action failed: {result.message}"
+
+            result = send_ping(
+                client,
+                server_ip_v4,
+                count=5,
+                interface=client_interface.if_name,
+            )
+            assert result.packets_received == 0, (
+                f"default DROP on {attached_ingress} was displaced by "
+                f"{aliased_dummy}: {result.packets_received} replies"
+            )
+        finally:
+            policy_client.set_default_action(
+                PolicyAction.PASS, direction="ingress", interface=attached_ingress
+            )
+
+    def test_egress_default_drop_survives_aliased_ifindex(
+        self,
+        nodes,
+        policy_client,
+        attached_egress,
+        clean_egress_rules,
+        aliased_dummy,
+        server_interface,
+        client_ip_v4,
+        nmap_installed_server,
+    ):
+        """Egress counterpart of the aliased-ifindex default-action test."""
+        server = nodes["server"]
+
+        result = policy_client.set_default_action(
+            PolicyAction.DROP, direction="egress", interface=attached_egress
+        )
+        assert result.success, f"set_default_action failed: {result.message}"
+        try:
+            result = policy_client.set_default_action(
+                PolicyAction.PASS, direction="egress", interface=aliased_dummy
+            )
+            assert result.success, f"set_default_action failed: {result.message}"
+
+            result = send_ping(
+                server,
+                client_ip_v4,
+                count=5,
+                interface=server_interface.if_name,
+            )
+            assert result.packets_received == 0, (
+                f"egress default DROP on {attached_egress} was displaced by "
+                f"{aliased_dummy}: {result.packets_received} replies"
             )
         finally:
             policy_client.set_default_action(

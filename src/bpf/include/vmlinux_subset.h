@@ -216,8 +216,12 @@ struct bpf_spin_lock {
 #define IPPROTO_ICMP 1
 #define IPPROTO_TCP 6
 #define IPPROTO_UDP 17
+#define IPPROTO_HOPOPTS 0   /* IPv6 Hop-by-Hop Options extension header */
+#define IPPROTO_ROUTING 43  /* IPv6 Routing extension header */
 #define IPPROTO_FRAGMENT 44 /* IPv6 fragment extension header */
+#define IPPROTO_AH 51       /* Authentication Header (IPv6 extension header) */
 #define IPPROTO_ICMPV6 58
+#define IPPROTO_DSTOPTS 60 /* IPv6 Destination Options extension header */
 
 /* IPv4 fragment flags/masks (host byte order after bpf_ntohs(iph->frag_off)) */
 #define IP_MF 0x2000     /* More Fragments flag */

@@ -32,6 +32,8 @@ struct InMemoryState {
     revoked_serials: Vec<Vec<u8>>,
     /// Maps node_id → cert PEM
     node_certs: HashMap<String, String>,
+    /// node_id → pending enrollment CSR PEM
+    enrollment_csrs: HashMap<String, String>,
     /// Maps (node_id, interface_name) → NodeInterface
     interfaces: HashMap<(String, String), NodeInterface>,
     audit_log: Vec<AuditEntry>,
@@ -121,6 +123,7 @@ impl ControllerStore for InMemoryControllerStore {
         state.rules.retain(|_, r| r.node_id != id);
         state.interfaces.retain(|(nid, _), _| nid != id);
         state.node_certs.remove(id);
+        state.enrollment_csrs.remove(id);
         state.enrollment_index.retain(|_, v| v != id);
         Ok(())
     }
@@ -873,6 +876,32 @@ impl ControllerStore for InMemoryControllerStore {
 
     async fn get_node_cert_pem(&self, node_id: &str) -> Result<Option<String>> {
         Ok(self.inner.lock().unwrap().node_certs.get(node_id).cloned())
+    }
+
+    // ── Pending enrollment CSRs ──────────────────────────────────────────────
+
+    async fn store_enrollment_csr(&self, node_id: &str, csr_pem: &str) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .enrollment_csrs
+            .insert(node_id.to_string(), csr_pem.to_string());
+        Ok(())
+    }
+
+    async fn get_enrollment_csr(&self, node_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .enrollment_csrs
+            .get(node_id)
+            .cloned())
+    }
+
+    async fn delete_enrollment_csr(&self, node_id: &str) -> Result<()> {
+        self.inner.lock().unwrap().enrollment_csrs.remove(node_id);
+        Ok(())
     }
 
     // ── Audit log ────────────────────────────────────────────────────────────

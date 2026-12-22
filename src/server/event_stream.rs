@@ -52,13 +52,15 @@ const MAP_TC_EVENTS: &str = "tc_events";
 const MAP_QUIC_INSPECT_EVENTS: &str = "quic_inspect_events";
 const MAP_TC_QUIC_INSPECT_EVENTS: &str = "tc_quic_inspect_events";
 
-use crate::types::{QUIC_INSPECT_MAX_DCID_LEN, QUIC_INSPECT_PAYLOAD_MAX};
+use crate::types::{
+    SniPendingEntry, MAX_L4_RULES, QUIC_INSPECT_MAX_DCID_LEN, QUIC_INSPECT_PAYLOAD_MAX,
+};
 
 /// Layout-compatible mirror of `struct quic_inspect_event` in policy_common.h.
 /// Emitted by xdp_quic_initial_inspect / tc_quic_initial_inspect when a packet
-/// passes the cheap QUIC long-header pre-checks; userspace will later derive
-/// Initial keys and extract the ClientHello SNI.  For Phase 2 the consumer
-/// just logs the event — decryption lands in a follow-up phase.
+/// passes the cheap QUIC long-header pre-checks.  Userspace derives the
+/// Initial keys, extracts the ClientHello SNI, and decides the flow from the
+/// event's SNI rule candidates and fallback verdict.
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct QuicInspectEvent {
@@ -70,9 +72,20 @@ pub struct QuicInspectEvent {
     pub payload_off: u16,
     pub payload_len: u16,
     pub dcid_len: u8,
-    pub _pad: [u8; 7],
+    /// Valid entries in `cands`
+    pub cand_count: u8,
+    pub _pad: [u8; 2],
+    /// PASS/DROP for a flow whose SNI matches no candidate (or that has none)
+    pub fallback_action: u32,
     pub dcid: [u8; QUIC_INSPECT_MAX_DCID_LEN],
     pub payload: [u8; QUIC_INSPECT_PAYLOAD_MAX],
+    /// Rule that decided `fallback_action` (0 = interface default action)
+    pub fallback_rule_id: u64,
+    /// The flow's SNI rules, in priority order
+    pub cands: [SniPendingEntry; MAX_L4_RULES],
+    /// `FlowVerdict::mac_tag` for the flow's verdict: non-zero when a MAC rule
+    /// took part in deciding it, so it holds only for this frame's MACs
+    pub mac_tag: u32,
 }
 
 unsafe impl Send for QuicInspectEvent {}
@@ -262,6 +275,13 @@ struct QuicInspectSample {
     ifindex: u32,
     dcid: Vec<u8>,
     payload: Vec<u8>,
+    /// The flow's SNI rules (`quic_inspect_event.cands`), in priority order.
+    candidates: Vec<SniPendingEntry>,
+    /// Verdict when the SNI matches none of `candidates`, and its rule id.
+    fallback_action: u32,
+    fallback_rule_id: u64,
+    /// Written into the verdict as-is (see `QuicInspectEvent::mac_tag`).
+    mac_tag: u32,
 }
 
 /// Compute the offset from CLOCK_MONOTONIC (used by bpf_ktime_get_ns) to
@@ -478,6 +498,8 @@ fn forward_quic_inspect_sample(
     let payload = ev.payload[..payload_len.min(ev.payload.len())].to_vec();
     let dcid = payload[6..6 + dcid_len].to_vec();
     let ifindex = ev.ifindex;
+    let cand_count = (ev.cand_count as usize).min(MAX_L4_RULES);
+    let candidates = ev.cands[..cand_count].to_vec();
     let sample = QuicInspectSample {
         direction,
         flow: ev.flow,
@@ -485,6 +507,10 @@ fn forward_quic_inspect_sample(
         ifindex,
         dcid,
         payload,
+        candidates,
+        fallback_action: ev.fallback_action,
+        fallback_rule_id: ev.fallback_rule_id,
+        mac_tag: ev.mac_tag,
     };
     if quic_tx.send(sample).is_err() {
         warn!(
@@ -573,12 +599,11 @@ async fn process_quic_sample(
     let key = reassembly_key_for(sample);
     let outcome = reasm.add_packet(key, &sample.payload, sample.version)?;
 
-    let (sni, write_verdict) = match outcome {
-        quic_initial::ReassemblyOutcome::Sni(s) => (Some(s), true),
-        // No SNI extension at all — there's no name to match, but the flow
-        // is fully inspected so cache a PASS to short-circuit subsequent
-        // packets.
-        quic_initial::ReassemblyOutcome::NoSni => (None, true),
+    let sni = match outcome {
+        quic_initial::ReassemblyOutcome::Sni(s) => Some(s),
+        // No SNI extension at all — no SNI rule can match, so the flow gets
+        // the fallback verdict, which is cached like any other.
+        quic_initial::ReassemblyOutcome::NoSni => None,
         // Bizarre / malformed: nothing more we can do for this flow.  Don't
         // cache a verdict — let the L4 path keep handling subsequent packets
         // normally (which is also PASS, since there's no other action).
@@ -613,81 +638,88 @@ async fn process_quic_sample(
     // Walk the matched rule's actions in priority order, mirroring the BPF
     // SNI path in tc_policy.bpf.c: LOG emits an event (rate-limited by the
     // per-action `param` ns), DROP is terminal and selects the verdict, PASS
-    // is a no-op.  If no rule matched (or no SNI extension), the verdict is
-    // PASS and no LOG events fire.
-    let action = match sni.as_deref() {
-        Some(name) => match quic_initial::match_sni_rules(name, sample.direction, bpf)? {
-            Some(m) => {
-                let now_ns = monotonic_now_ns();
-                let mut final_action = PolicyActionEnum::Pass as u32;
-                let mut log_actions: Vec<&crate::types::RuleAction> = Vec::new();
-                for ra in &m.actions {
-                    let a = ra.action;
-                    if a == PolicyActionEnum::Drop as u32 {
-                        final_action = a;
-                        break;
-                    } else if a == PolicyActionEnum::Log as u32 {
-                        log_actions.push(ra);
-                    }
-                    // PASS / anything else: no-op, keep walking.
+    // is a no-op.  If none of the flow's SNI rules matched (or there is no
+    // SNI extension) they don't apply, and the flow gets the fallback the
+    // data plane computed with them left out — as the TCP SNI path does.
+    let matched = match sni.as_deref() {
+        Some(name) => {
+            quic_initial::match_sni_rules(name, &sample.candidates, sample.direction, bpf)?
+        }
+        None => None,
+    };
+    let action = match matched {
+        Some(m) => {
+            let name = sni.as_deref().unwrap_or_default();
+            let now_ns = monotonic_now_ns();
+            let mut final_action = PolicyActionEnum::Pass as u32;
+            let mut log_actions: Vec<&crate::types::RuleAction> = Vec::new();
+            for ra in &m.actions {
+                let a = ra.action;
+                if a == PolicyActionEnum::Drop as u32 {
+                    final_action = a;
+                    break;
+                } else if a == PolicyActionEnum::Log as u32 {
+                    log_actions.push(ra);
                 }
-                info!(
-                    "quic_inspect: SNI={} matched rule_id={} action={}",
-                    name,
+                // PASS / anything else: no-op, keep walking.
+            }
+            info!(
+                "quic_inspect: SNI={} matched rule_id={} action={}",
+                name,
+                m.rule_id,
+                PolicyAction::from(final_action)
+            );
+            for ra in log_actions {
+                let param = ra.param;
+                let allow = if param == 0 {
+                    true
+                } else {
+                    let last = last_log_ns.get(&m.rule_id).copied().unwrap_or(0);
+                    now_ns.saturating_sub(last) >= param
+                };
+                if !allow {
+                    continue;
+                }
+                last_log_ns.insert(m.rule_id, now_ns);
+                emit_quic_log_event(tx, sample, m.rule_id, final_action, name);
+            }
+            // Bump rule_stats so the operator-visible counters reflect
+            // the QUIC SNI match the same way TCP SNI / L4 matches do.
+            // Best-effort: a failure here doesn't change the verdict.
+            if let Err(e) =
+                bpf.bump_rule_stats(m.rule_id, sample.direction, sample.payload.len() as u64)
+            {
+                log::warn!(
+                    "quic_inspect: bump_rule_stats(rule_id={}) failed: {:#}",
                     m.rule_id,
-                    PolicyAction::from(final_action)
+                    e
                 );
-                for ra in log_actions {
-                    let param = ra.param;
-                    let allow = if param == 0 {
-                        true
-                    } else {
-                        let last = last_log_ns.get(&m.rule_id).copied().unwrap_or(0);
-                        now_ns.saturating_sub(last) >= param
-                    };
-                    if !allow {
-                        continue;
-                    }
-                    last_log_ns.insert(m.rule_id, now_ns);
-                    emit_quic_log_event(tx, sample, m.rule_id, final_action, name);
-                }
-                // Bump rule_stats so the operator-visible counters reflect
-                // the QUIC SNI match the same way TCP SNI / L4 matches do.
-                // Best-effort: a failure here doesn't change the verdict.
-                if let Err(e) =
-                    bpf.bump_rule_stats(m.rule_id, sample.direction, sample.payload.len() as u64)
-                {
-                    log::warn!(
-                        "quic_inspect: bump_rule_stats(rule_id={}) failed: {:#}",
-                        m.rule_id,
-                        e
-                    );
-                }
-                final_action
             }
-            None => {
-                log::debug!(
-                    "quic_inspect: SNI={} no rule match, writing PASS verdict",
-                    name
-                );
-                PolicyActionEnum::Pass as u32
-            }
-        },
+            final_action
+        }
         None => {
-            log::debug!("quic_inspect: ClientHello has no SNI extension, writing PASS");
-            PolicyActionEnum::Pass as u32
+            // Only PASS/DROP is taken from the fallback, as on the TCP path.
+            let action = if sample.fallback_action == PolicyActionEnum::Drop as u32 {
+                PolicyActionEnum::Drop as u32
+            } else {
+                PolicyActionEnum::Pass as u32
+            };
+            log::debug!(
+                "quic_inspect: SNI={} matched none of {} SNI rule(s), fallback {} (rule_id={})",
+                sni.as_deref().unwrap_or("<none>"),
+                sample.candidates.len(),
+                PolicyAction::from(action),
+                sample.fallback_rule_id
+            );
+            action
         }
     };
-
-    if !write_verdict {
-        return Ok(());
-    }
 
     let vkey = flow_to_verdict_key(&sample.flow, sample.ifindex);
     let now_ns = monotonic_now_ns();
     let verdict = FlowVerdict {
         action,
-        _pad: 0,
+        mac_tag: sample.mac_tag,
         timestamp_ns: now_ns,
         expires_ns: now_ns + QUIC_VERDICT_TTL_NS,
         packets: 0,
@@ -1420,5 +1452,191 @@ mod tests {
             direction: "EGRESS".to_string(),
         };
         assert_eq!(tagged.direction, "EGRESS");
+    }
+
+    // ── process_quic_sample: SNI candidates and fallback ────────────────────
+    //
+    // The RFC 9001 §A.2 client Initial carries SNI "example.com" in a single
+    // packet, so one sample completes inspection and writes the verdict.
+
+    use crate::traits::MockBpfOperations;
+    use crate::types::{SniRuleEntry, QUIC_VERSION_V1, SNI_MATCH_EXACT};
+
+    const IFINDEX: u32 = 3;
+
+    fn candidate(rule_id: u64, action: PolicyAction) -> SniPendingEntry {
+        let mut c = SniPendingEntry {
+            rule_id,
+            num_actions: 1,
+            ..Default::default()
+        };
+        c.actions[0].action = action as u32;
+        c
+    }
+
+    fn exact_sni(pattern: &str) -> SniRuleEntry {
+        let mut e = SniRuleEntry {
+            sni_match_type: SNI_MATCH_EXACT,
+            sni_len: pattern.len() as u8,
+            ..Default::default()
+        };
+        e.sni_pattern[..pattern.len()].copy_from_slice(pattern.as_bytes());
+        e
+    }
+
+    fn example_com_sample(
+        candidates: Vec<SniPendingEntry>,
+        fallback_action: PolicyAction,
+        fallback_rule_id: u64,
+    ) -> QuicInspectSample {
+        let payload = quic_initial::tests::rfc9001_a2_packet();
+        let dcid = payload[6..14].to_vec();
+        QuicInspectSample {
+            direction: Direction::Egress,
+            flow: make_flow(AF_INET, 1, 2, 50_000, 443, libc::IPPROTO_UDP as u8, 0),
+            version: QUIC_VERSION_V1,
+            ifindex: IFINDEX,
+            dcid,
+            payload,
+            candidates,
+            fallback_action: fallback_action as u32,
+            fallback_rule_id,
+            mac_tag: 0,
+        }
+    }
+
+    /// Each rule id's SNI pattern; ids not listed must never be looked up.
+    fn expect_sni_rules(mock: &mut MockBpfOperations, rules: &'static [(u64, &'static str)]) {
+        mock.expect_lookup_sni_rule()
+            .withf(|id, dir| rules.iter().any(|(r, _)| r == id) && *dir == Direction::Egress)
+            .returning(|id, _| {
+                let pat = rules.iter().find(|(r, _)| *r == id).unwrap().1;
+                Ok(Some(exact_sni(pat)))
+            });
+    }
+
+    fn expect_verdict(mock: &mut MockBpfOperations, action: PolicyAction) {
+        mock.expect_update_flow_verdict()
+            .withf(move |k, v, dir| {
+                v.action == action as u32
+                    && k.ifindex == IFINDEX
+                    && k.dport == 443
+                    && *dir == Direction::Egress
+            })
+            .times(1)
+            .returning(|_, _, _| Ok(()));
+    }
+
+    async fn run(mock: MockBpfOperations, sample: QuicInspectSample) {
+        let svc = Arc::new(Mutex::new(PolicyService::new(Box::new(mock))));
+        let mut reasm = quic_initial::ReassemblyTable::new();
+        let (tx, _rx) = broadcast::channel(16);
+        let mut last_log_ns = std::collections::HashMap::new();
+        process_quic_sample(&sample, &svc, &mut reasm, &tx, &mut last_log_ns)
+            .await
+            .unwrap();
+    }
+
+    /// An allow-list ("PASS sni=allowed" in front of a broader DROP): an SNI
+    /// matching none of the flow's SNI rules gets the data plane's fallback,
+    /// not PASS.
+    #[tokio::test]
+    async fn quic_sni_miss_applies_fallback_drop() {
+        let mut mock = MockBpfOperations::new();
+        expect_sni_rules(&mut mock, &[(10, "allowed.example")]);
+        expect_verdict(&mut mock, PolicyAction::Drop);
+        mock.expect_bump_rule_stats().times(0);
+        let sample = example_com_sample(
+            vec![candidate(10, PolicyAction::Pass)],
+            PolicyAction::Drop,
+            20,
+        );
+        run(mock, sample).await;
+    }
+
+    #[tokio::test]
+    async fn quic_sni_miss_applies_fallback_pass() {
+        let mut mock = MockBpfOperations::new();
+        expect_sni_rules(&mut mock, &[(10, "blocked.example")]);
+        expect_verdict(&mut mock, PolicyAction::Pass);
+        let sample = example_com_sample(
+            vec![candidate(10, PolicyAction::Drop)],
+            PolicyAction::Pass,
+            0,
+        );
+        run(mock, sample).await;
+    }
+
+    /// A matching candidate decides the flow; the fallback is not used.
+    #[tokio::test]
+    async fn quic_sni_match_applies_candidate_actions() {
+        let mut mock = MockBpfOperations::new();
+        expect_sni_rules(&mut mock, &[(10, "example.com")]);
+        expect_verdict(&mut mock, PolicyAction::Drop);
+        mock.expect_bump_rule_stats()
+            .withf(|id, dir, _| *id == 10 && *dir == Direction::Egress)
+            .times(1)
+            .returning(|_, _, _| Ok(()));
+        let sample = example_com_sample(
+            vec![candidate(10, PolicyAction::Drop)],
+            PolicyAction::Pass,
+            0,
+        );
+        run(mock, sample).await;
+    }
+
+    /// Candidates are tried in the data plane's (priority) order, not by rule
+    /// id: the first matching one wins.
+    #[tokio::test]
+    async fn quic_first_matching_candidate_wins() {
+        let mut mock = MockBpfOperations::new();
+        expect_sni_rules(&mut mock, &[(900, "example.com"), (100, "example.com")]);
+        expect_verdict(&mut mock, PolicyAction::Pass);
+        mock.expect_bump_rule_stats()
+            .withf(|id, _, _| *id == 900)
+            .times(1)
+            .returning(|_, _, _| Ok(()));
+        let sample = example_com_sample(
+            vec![
+                candidate(900, PolicyAction::Pass),
+                candidate(100, PolicyAction::Drop),
+            ],
+            PolicyAction::Pass,
+            0,
+        );
+        run(mock, sample).await;
+    }
+
+    /// A verdict a MAC rule took part in stays bound to the frame's MACs: the
+    /// event's tag is written into it unchanged.
+    #[tokio::test]
+    async fn quic_verdict_carries_mac_tag() {
+        let mut mock = MockBpfOperations::new();
+        expect_sni_rules(&mut mock, &[(10, "allowed.example")]);
+        mock.expect_update_flow_verdict()
+            .withf(|_, v, _| v.action == PolicyAction::Drop as u32 && v.mac_tag == 0xabcd_1234)
+            .times(1)
+            .returning(|_, _, _| Ok(()));
+        let mut sample = example_com_sample(
+            vec![candidate(10, PolicyAction::Pass)],
+            PolicyAction::Drop,
+            20,
+        );
+        sample.mac_tag = 0xabcd_1234;
+        run(mock, sample).await;
+    }
+
+    /// A candidate whose SNI entry has since been deleted no longer applies.
+    #[tokio::test]
+    async fn quic_deleted_candidate_is_skipped() {
+        let mut mock = MockBpfOperations::new();
+        mock.expect_lookup_sni_rule().returning(|_, _| Ok(None));
+        expect_verdict(&mut mock, PolicyAction::Drop);
+        let sample = example_com_sample(
+            vec![candidate(10, PolicyAction::Pass)],
+            PolicyAction::Drop,
+            0,
+        );
+        run(mock, sample).await;
     }
 }

@@ -89,13 +89,14 @@ Packet arrives
     │
     ▼
 Parse L2 (Ethernet, VLAN)
-    │
+    │ Not IPv4/IPv6 → PASS (outside IP policy)
     ▼
 Parse L3 (IPv4 / IPv6) → update per-L3 stats
     │
     ▼
 Parse L4 (TCP / UDP / ICMP / QUIC detection)
-    │
+    │ Malformed IPv4/IPv6 → DROP, count parse_errors (see below)
+    │ Non-first fragment → no ports; matched on IPs/protocol only
     ▼
 Check flow_verdict_cache (per-flow fast-path: plain L4, SNI, Suricata IPS/IDS)
     │ Cache hit → apply cached verdict (PASS or DROP), bump rule_stats, return
@@ -126,6 +127,29 @@ FIB forwarding (tail call if enabled on the ingress interface)
 Return XDP_PASS / XDP_DROP / XDP_REDIRECT  (or TC_ACT_OK / TC_ACT_SHOT)
 ```
 
+**Malformed IP is dropped before policy.** An IPv4/IPv6 packet whose L3 or L4
+header is truncated or invalid (IHL < 5, `tot_len` shorter than the header, a
+TCP/UDP/ICMP header cut short) is dropped on ingress and egress, whatever the
+interface default action, and counted in `parse_errors`. The stack would
+discard most of these anyway; the case that matters is a first fragment too
+short to hold its TCP/UDP header (RFC 1858 "tiny fragment"). Passing it would
+let the datagram reach reassembly without its ports ever being checked, since
+the remaining fragments carry no ports. On egress, where skbs can be
+non-linear, TC first pulls the headers into the linear area and re-parses, so
+only genuinely malformed packets are dropped. IPv4 `tot_len` 0 (BIG TCP GSO
+on egress) is not treated as malformed.
+
+**IPv6 extension headers are walked to the upper-layer header.** Hop-by-Hop,
+Routing, Fragment, Destination Options and AH headers are skipped (the set the
+kernel itself skips), so the flow key carries the real protocol and ports
+whatever headers precede them. ESP and No Next Header end the chain and match
+as protocol 50 / 59 with no ports. A chain that the walk cannot finish is
+malformed and dropped: one longer than 8 headers or 2048 bytes (IPv6 header
+included), one truncated, or one running past `payload_len`, which includes a
+first fragment that doesn't carry the whole chain (RFC 8200 §4.5). As with
+IPv4 `tot_len`, `payload_len` bounds the L4 size checks; `payload_len` 0
+(jumbogram, IPv6 BIG TCP) falls back to the packet bounds.
+
 ### Two-level LPM architecture
 
 IP matching uses a two-level Longest Prefix Match trie to support independent
@@ -150,9 +174,28 @@ src_lpm_v4  (LPM_TRIE)
                                                   }
 ```
 
-Both levels use ancestor walking (up to `MAX_LPM_ANCESTORS = 8`), so a packet
+Both levels use ancestor walking (up to `MAX_LPM_ANCESTORS = 6`), so a packet
 from `10.1.2.3` will match rules for `10.1.2.0/24`, `10.1.0.0/16`,
 `10.0.0.0/8`, and `0.0.0.0/0` in order of specificity.
+
+The walk visits at most six nested prefixes per level: the source prefixes on
+one interface, and the destination prefixes within one source prefix. A packet
+covered by more would never reach the broadest of them, so adding a rule that
+would nest a seventh prefix (anywhere in the chain, not only at the bottom) is
+refused with a `Source prefix …` or `Destination prefix … would be nested 7
+deep (max 6)` error. Sibling prefixes don't count against each other; only
+prefixes that contain one another do.
+Scheduled rules outside their window count too, although they hold no map
+entries until the window opens, so a rule is never accepted that would later
+stop a scheduled one from activating.
+
+The walk stops at the most specific (source, destination) entry holding a rule
+that matches on everything decidable there — protocol, ports, QUIC version and
+MAC. An entry whose rules match only on protocol/ports but fail a MAC or QUIC
+version criterion is skipped, so the packet continues to broader prefixes and,
+failing those, the default action. SNI is decided later by the inspector, so a
+rule with an `sni` criterion counts as a match for this purpose; see
+[When no SNI rule matches](#when-no-sni-rule-matches).
 
 The `l4_rule` struct is kept at **96 bytes**. MAC fields live in a separate
 sidecar map (see [MAC matching](#mac-matching)) rather than inline, to avoid
@@ -166,7 +209,7 @@ aggressively-unrolled rule scan loops.
 | `MAX_SRC_GROUPS` | 4096 | Level-1 source prefix groups |
 | `MAX_DST_ENTRIES_PER_GROUP` | 512 | Destination prefixes per source group |
 | `MAX_L4_RULES` | 8 | L4 rules per destination prefix |
-| `MAX_LPM_ANCESTORS` | 8 | Ancestor walk depth |
+| `MAX_LPM_ANCESTORS` | 6 | Ancestor walk depth (nested prefixes per level; deeper rules are refused) |
 | `MAX_ACTIONS_PER_RULE` | 4 | Actions per rule |
 | `MAX_FLOW_VERDICTS` | 65536 | Verdict cache entries (per direction) |
 | `MAX_FLOWS_TO_INSPECT` | 65536 | Flows queued for Suricata |
@@ -216,6 +259,18 @@ Three classes of writer populate it:
    `process_rule_actions` so those flows keep re-evaluating every packet
    (per-packet logging, IPS mirroring). SNI rules go through the tail-call path
    and are seeded there.
+
+   Neither is a verdict seeded when it depends on per-packet state that the
+   5-tuple key doesn't carry (`rule_per_packet`), whether the rule was in the
+   entry the walk selected or in a more specific one it fell through:
+   - **MAC criteria, matched or not.** Frames from different MACs can share
+     a 5-tuple (a host spoofing another's IP is what MAC rules are for), so a
+     cached verdict would hand one MAC's decision to all of them. Flows that
+     meet a MAC rule re-walk the trie on every packet.
+   - **A QUIC version the packet fails.** Otherwise a non-QUIC (or short-header)
+     datagram would cache PASS, and the flow's later Initials would ride it
+     past the rule. A version that *matches* is cached: short-header packets
+     carry no version and get the rule's verdict only through the cache.
 2. **SNI inspectors** — `xdp_sni_inspect` / `tc_sni_inspect` (TCP) and
    `process_quic_sample` (UDP/QUIC) after the ClientHello is matched.
 3. **Suricata IPS** — the EVE consumer writes DROP verdicts; the `INSPECT`
@@ -456,6 +511,38 @@ whose `sni_match_type != SNI_MATCH_NONE` into `pkt_scratch.sni_pending[]`, then
 tail-calls the inspector once. The inspector parses the ClientHello once and
 checks each pending rule's SNI pattern in turn.
 
+#### When no SNI rule matches
+
+SNI rules that don't match the ClientHello don't apply. An SNI rule matches
+only when the segment's ClientHello names a matching server, so the flow is
+decided as "no SNI rule matched" by its first TCP segment that carries payload
+and doesn't prove a matching SNI. That includes a ClientHello naming another
+site, a ClientHello with no SNI extension, a ClientHello split across segments
+so the SNI isn't in the segment the inspector sees (common on XDP ingress,
+which sees single frames, with ~2 KB post-quantum ClientHellos), and a first
+payload that isn't TLS at all. In that case:
+
+- if a non-SNI rule in the same entry matched (and didn't drop), the flow
+  passes;
+- otherwise the flow gets what the rest of the policy says — the most specific
+  broader entry with a matching non-SNI rule (DROP if any such rule there
+  drops), else the interface default action. This is what makes an SNI
+  allow-list work: `PASS sni=allowed.example` in front of a broader `DROP`
+  (or default DROP) drops every other SNI. Only PASS/DROP is taken from that
+  fallback rule; its LOG / INSPECT actions don't fire for the flow.
+
+The verdict is cached (`SNI_VERDICT_TTL_NS`). Segments with no TCP payload
+before that (SYN, ACK, …) are passed without caching, since the SNI isn't known
+yet. Under an SNI allow-list, a client whose first data segment is lost and
+then arrives out of order, or whose SNI lands in a later segment, is dropped.
+Failing open there would let any client past the allow-list by not naming a
+site.
+
+QUIC flows are decided the same way, by the userspace inspector: the BPF
+Initial inspector computes this no-match verdict and ships it with the flow's
+queued SNI rules (see [UDP/QUIC path](#udpquic-path)). A QUIC ClientHello with
+no SNI extension gets the no-match verdict too.
+
 #### `match_sni_in_packet`
 
 In-kernel walk of the TLS handshake (`include/policy_common.h`):
@@ -531,7 +618,8 @@ when a UDP packet matches a rule whose `sni_match_type` is non-zero.
 | 4 | Version is `0x00000001` (v1) or `0x6b3343cf` (v2) | pass |
 | 5 | Long-header type matches Initial (v1: `0b00`, v2: `0b01`) | pass |
 | 6 | `1 ≤ dcid_len ≤ 20` | pass |
-| 7 | Reserve a `quic_inspect_event` on the ringbuf, fill 5-tuple + version + first ≤ 1280 B of payload, submit | drop the inspection; userspace picks up the next Initial in the burst |
+| 7 | Compute the no-match verdict (`*_sni_no_match_action`, as on the TCP path) | — |
+| 8 | Reserve a `quic_inspect_event` on the ringbuf, fill 5-tuple + version + first ≤ 1280 B of payload + the queued SNI rules (`sni_pending[]`, with actions) + the no-match verdict, submit | drop the inspection; userspace picks up the next Initial in the burst |
 
 The BPF program **does not seed a verdict**. Modern Firefox/Chrome spread the
 ClientHello across multiple Initials with deliberately gappy, out-of-order
@@ -625,7 +713,7 @@ DCID)`, owned by the per-direction consumer task. For each Initial:
 3. Re-walk chunks in offset order to produce the largest contiguous prefix from
    offset 0 and classify:
    - `Sni(name)` — full CH, `server_name` found. Entry removed; verdict written.
-   - `NoSni` — full CH, no `server_name`. Entry removed; PASS verdict written.
+   - `NoSni` — full CH, no `server_name`. Entry removed; the event's no-match verdict written.
    - `Partial { have, need }` — TLS handshake header parsed; awaiting body. Entry retained.
    - `NeedMore { contiguous }` — < 4 bytes contiguous from 0; can't even read the handshake length. Entry retained.
    - `NotClientHello` — contiguous prefix exists but first byte isn't `0x01`. Entry removed; no verdict (L4 path keeps handling the flow normally).
@@ -646,12 +734,15 @@ extensions`, then a linear scan for the `server_name` extension (type `0x0000`,
 RFC 6066 §3). Only the first `host_name` entry is returned. No external TLS
 parser dependency.
 
-`match_sni_rules` walks `list_policy_rules_v4` + `list_policy_rules_v6`, filters
-to UDP rules with `sni_match_type != SNI_MATCH_NONE`, looks up each matching
-rule's `SniRuleEntry`, and returns the first match's full action list (scanned
-in `rule_id` order for determinism). The caller runs the standard action loop.
-The map mirror is the same `sni_rules` (XDP) / `tc_sni_rules` (TC) map the TCP
-path uses, so userspace and the BPF inspector see exactly the same patterns.
+`match_sni_rules` tries only the SNI rules the data plane queued for the flow
+(`quic_inspect_event.cands[]`) — already narrowed by interface, prefixes,
+ports, QUIC version and MAC — in their priority order, looks up each one's
+`SniRuleEntry`, and returns the first match's action list (as carried in the
+event). The caller runs the standard action loop. If none matches, the flow gets
+the event's no-match verdict (`fallback_action`; see
+[When no SNI rule matches](#when-no-sni-rule-matches)). The pattern map is the
+same `sni_rules` (XDP) / `tc_sni_rules` (TC) map the TCP path uses, so userspace
+and the BPF inspector see exactly the same patterns.
 
 ### Limitations
 

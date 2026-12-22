@@ -21,6 +21,8 @@ and are pushed to the chosen node by the sender fixtures below.
 
 import base64
 import logging
+import shlex
+import subprocess
 import time
 from pathlib import Path
 from typing import Callable, Iterator, Union
@@ -53,13 +55,18 @@ _QUIC_SCRIPT_REMOTE = "/usr/local/bin/quic_sni_send.py"
 _LISTENER_SCRIPT = """
 import socket, sys
 port = int(sys.argv[1])
-s = socket.socket()
+# Dual-stack: IPv4 clients arrive as v4-mapped addresses.
+s = socket.socket(socket.AF_INET6)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("0.0.0.0", port))
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+s.bind(("::", port))
 s.listen(128)
 while True:
     try:
         c, _ = s.accept()
+        # Bounded so a flow whose data/FIN the policy drops (a cached DROP
+        # verdict) can't wedge this single-threaded loop for the whole suite.
+        c.settimeout(2.0)
         try:
             c.recv(4096)
         except OSError:
@@ -69,6 +76,12 @@ while True:
         break
 """
 _LISTENER_REMOTE = "/usr/local/bin/sni_tcp_listener.py"
+
+# Tests pin sender source ports in this range (--src-port) to get distinct,
+# repeatable 5-tuples.  It is reserved from the sender node's ephemeral
+# allocator so an earlier connection (e.g. one still in TIME_WAIT) can't hold
+# a pinned port and make bind() fail with EADDRINUSE.
+_PINNED_SRC_PORTS = "50000-50999"
 
 
 # ============================================================================
@@ -184,6 +197,22 @@ def client_ip_v4(client_interface) -> netaddr.IPAddress:
     ip = client_interface.get_ip_address()
     if ip is None:
         pytest.skip("No IPv4 address configured on client interface")
+    return ip
+
+
+@pytest.fixture(scope="package")
+def server_ip_v6(server_interface) -> netaddr.IPAddress:
+    ip = server_interface.get_ipv6_address()
+    if ip is None:
+        pytest.skip("No IPv6 address configured on server interface")
+    return ip
+
+
+@pytest.fixture(scope="package")
+def client_ip_v6(client_interface) -> netaddr.IPAddress:
+    ip = client_interface.get_ipv6_address()
+    if ip is None:
+        pytest.skip("No IPv6 address configured on client interface")
     return ip
 
 
@@ -304,6 +333,24 @@ def _push_script(node, local_path: Path, remote_path: str) -> None:
     )
 
 
+def _reserve_pinned_src_ports(node) -> None:
+    node.ssh_command(
+        f"sudo sysctl -qw net.ipv4.ip_local_reserved_ports={_PINNED_SRC_PORTS}"
+    )
+
+
+def _run_sender(node, cmd: str) -> str:
+    """Run a sender script, putting its stderr into the error on failure."""
+    try:
+        return node.ssh_command(cmd, timeout=15)
+    except subprocess.CalledProcessError as e:
+        raise AssertionError(
+            f"sender failed (exit {e.returncode}): {cmd}\n"
+            f"stdout: {(e.output or '').strip()}\n"
+            f"stderr: {(e.stderr or '').strip()}"
+        ) from e
+
+
 def _push_inline(node, content: str, remote_path: str) -> None:
     encoded = base64.b64encode(content.encode()).decode()
     node.ssh_command(
@@ -313,8 +360,36 @@ def _push_inline(node, content: str, remote_path: str) -> None:
 
 
 # ============================================================================
-# TCP TLS listener on the client (passive, for egress-direction tests)
+# Passive TCP TLS listeners
 # ============================================================================
+
+
+def _start_tcp_listeners(node, name: str) -> list:
+    """Start an accept-and-close listener on `node` on each TLS port in use."""
+    _push_inline(node, _LISTENER_SCRIPT, _LISTENER_REMOTE)
+    # 443 and 8443 cover everything the current suite needs; add more here
+    # when tests grow.
+    pids = []
+    for port in (443, 8443):
+        out = node.ssh_command(
+            f"sudo bash -c 'nohup python3 {_LISTENER_REMOTE} {port} "
+            f">/tmp/sni_listener_{port}.log 2>&1 & echo $!'",
+            timeout=10,
+        )
+        pid = out.strip().splitlines()[-1]
+        pids.append(pid)
+        logger.info(f"started TCP SNI listener on {name}:{port} pid={pid}")
+    # Give the listeners a moment to bind.
+    time.sleep(0.5)
+    return pids
+
+
+def _stop_tcp_listeners(node, pids: list) -> None:
+    for pid in pids:
+        try:
+            node.ssh_command(f"sudo kill {pid} 2>/dev/null || true")
+        except Exception:
+            pass
 
 
 @pytest.fixture(scope="package")
@@ -325,32 +400,17 @@ def tcp_sni_listener(nodes):
     of these so the kernel completes the 3WHS and the ClientHello data
     segment actually leaves the server NIC for the TC inspector to see.
     """
-    client = nodes["client"]
-    _push_inline(client, _LISTENER_SCRIPT, _LISTENER_REMOTE)
-
-    # Run a listener per port we use in tests.  443 and 8443 cover everything
-    # the current suite needs; add more here when tests grow.
-    pids = []
-    for port in (443, 8443):
-        out = client.ssh_command(
-            f"sudo bash -c 'nohup python3 {_LISTENER_REMOTE} {port} "
-            f">/tmp/sni_listener_{port}.log 2>&1 & echo $!'",
-            timeout=10,
-        )
-        pid = out.strip().splitlines()[-1]
-        pids.append((port, pid))
-        logger.info(f"started TCP SNI listener on client:{port} pid={pid}")
-
-    # Give the listeners a moment to bind.
-    time.sleep(0.5)
-
+    pids = _start_tcp_listeners(nodes["client"], "client")
     yield
+    _stop_tcp_listeners(nodes["client"], pids)
 
-    for port, pid in pids:
-        try:
-            client.ssh_command(f"sudo kill {pid} 2>/dev/null || true")
-        except Exception:
-            pass
+
+@pytest.fixture(scope="package")
+def tcp_sni_listener_ingress(nodes):
+    """`tcp_sni_listener` on the server, for the XDP ingress inspector."""
+    pids = _start_tcp_listeners(nodes["server"], "server")
+    yield
+    _stop_tcp_listeners(nodes["server"], pids)
 
 
 # ============================================================================
@@ -358,14 +418,9 @@ def tcp_sni_listener(nodes):
 # ============================================================================
 
 
-@pytest.fixture(scope="package")
-def tls_sender(nodes, scapy_installed) -> Iterator[Callable]:
-    """
-    Return a callable that runs the scapy TLS ClientHello sender on the
-    server (egress origin).  Returns the script's stdout for diagnostics.
-    """
-    server = nodes["server"]
-    _push_script(server, _TLS_SCRIPT_LOCAL, _TLS_SCRIPT_REMOTE)
+def _tls_send_fn(node, name: str) -> Callable:
+    _push_script(node, _TLS_SCRIPT_LOCAL, _TLS_SCRIPT_REMOTE)
+    _reserve_pinned_src_ports(node)
 
     def _send(
         target_ip,
@@ -374,17 +429,46 @@ def tls_sender(nodes, scapy_installed) -> Iterator[Callable]:
         *,
         pad_to: int = 0,
         src_port: int = 0,
+        dstopts: int = 0,
+        no_sni: bool = False,
+        split: int = 0,
+        raw: Union[str, None] = None,
     ) -> str:
         cmd = f"python3 {_TLS_SCRIPT_REMOTE} {target_ip} {target_port} {sni}"
+        if dstopts:
+            # IPV6_DSTOPTS needs CAP_NET_RAW.
+            cmd = f"sudo {cmd} --dstopts {dstopts}"
         if pad_to:
             cmd += f" --pad-to {pad_to}"
         if src_port:
             cmd += f" --src-port {src_port}"
-        out = server.ssh_command(cmd, timeout=15)
-        logger.info(f"tls_sni_send: {out.strip()}")
+        if no_sni:
+            cmd += " --no-sni"
+        if split:
+            cmd += f" --split {split}"
+        if raw is not None:
+            cmd += f" --raw {shlex.quote(raw)}"
+        out = _run_sender(node, cmd)
+        logger.info(f"tls_sni_send ({name}): {out.strip()}")
         return out
 
-    yield _send
+    return _send
+
+
+@pytest.fixture(scope="package")
+def tls_sender(nodes, scapy_installed) -> Iterator[Callable]:
+    """
+    Return a callable that runs the scapy TLS ClientHello sender on the
+    server (egress origin).  Returns the script's stdout for diagnostics.
+    """
+    yield _tls_send_fn(nodes["server"], "egress")
+
+
+@pytest.fixture(scope="package")
+def tls_sender_ingress(nodes, install_packages) -> Iterator[Callable]:
+    """`tls_sender` run from the client node, for the XDP ingress inspector."""
+    install_packages("client", ["python3-scapy"])
+    yield _tls_send_fn(nodes["client"], "ingress")
 
 
 @pytest.fixture(scope="package")
@@ -395,6 +479,7 @@ def quic_sender(nodes, aioquic_installed) -> Iterator[Callable]:
     """
     server = nodes["server"]
     _push_script(server, _QUIC_SCRIPT_LOCAL, _QUIC_SCRIPT_REMOTE)
+    _reserve_pinned_src_ports(server)
 
     def _send(
         target_ip,
@@ -410,7 +495,7 @@ def quic_sender(nodes, aioquic_installed) -> Iterator[Callable]:
         )
         if src_port:
             cmd += f" --src-port {src_port}"
-        out = server.ssh_command(cmd, timeout=15)
+        out = _run_sender(server, cmd)
         logger.info(f"quic_sni_send: {out.strip()}")
         return out
 
@@ -427,6 +512,7 @@ def quic_sender_ingress(nodes, install_packages) -> Iterator[Callable]:
     install_packages("client", ["python3-aioquic"])
     client = nodes["client"]
     _push_script(client, _QUIC_SCRIPT_LOCAL, _QUIC_SCRIPT_REMOTE)
+    _reserve_pinned_src_ports(client)
 
     def _send(
         target_ip,
@@ -442,7 +528,7 @@ def quic_sender_ingress(nodes, install_packages) -> Iterator[Callable]:
         )
         if src_port:
             cmd += f" --src-port {src_port}"
-        out = client.ssh_command(cmd, timeout=15)
+        out = _run_sender(client, cmd)
         logger.info(f"quic_sni_send (ingress): {out.strip()}")
         return out
 

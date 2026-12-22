@@ -69,7 +69,6 @@ endif
 	install -D -m 755 target/release/policy-controller-bootstrap-tenant $(CURDIR)/debian/policy-controller/usr/bin/policy-controller-bootstrap-tenant
 	install -D -m 644 debian/policy-controller.service $(CURDIR)/debian/policy-controller/usr/lib/systemd/system/policy-controller.service
 	install -d $(CURDIR)/debian/policy-controller/etc/policy-controller
-	install -d $(CURDIR)/debian/policy-controller/var/lib/policy-controller
 	# Controller web UI → policy-controller-web package
 	install -d $(CURDIR)/debian/policy-controller-web/usr/share/policy-controller/web
 	cp -r fleet/controller/web/dist/* $(CURDIR)/debian/policy-controller-web/usr/share/policy-controller/web/

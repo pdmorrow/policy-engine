@@ -130,7 +130,9 @@ pub trait BpfOperations: Send + Sync {
         ifindex: u32,
     ) -> Result<()>;
 
-    /// Get the per-interface default action (returns None if not explicitly set)
+    /// Get the per-interface default action as the data plane sees it.  None
+    /// means no entry, which the data plane treats as PASS (an explicit PASS is
+    /// stored as no entry).
     fn get_default_action(
         &self,
         direction: Direction,

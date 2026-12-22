@@ -55,13 +55,65 @@
 #define QUIC_VERSION_V2 0x6b3343cfU  /* RFC 9369 QUIC v2 */
 
 /*
- * Return value from parse_packet / tc_parse_packet indicating a non-first
- * IP fragment.  The flow key contains valid src/dst addresses and protocol
- * but sport/dport are 0 (no L4 header present in non-first fragments).
- * Distinct from -1 (genuine parse error) so the caller can count fragments
- * separately and still apply IP/protocol-only policy matching.
+ * Negative return values from parse_packet / tc_parse_packet and the
+ * parse_ipv4 / parse_ipv6 helpers they call.
+ *
+ * PARSE_NOT_IP:        not IPv4/IPv6 (or the L2 header itself is truncated,
+ *                      so no IP header can follow).  Outside IP policy:
+ *                      callers pass it.
+ * PARSE_NONFIRST_FRAG: a non-first IP fragment.  The flow key holds valid
+ *                      src/dst addresses and protocol but sport/dport are 0
+ *                      (no L4 header in non-first fragments); callers count
+ *                      it and apply IP/protocol-only policy matching.
+ * PARSE_MALFORMED:     IPv4/IPv6 whose L3 or L4 header is truncated or
+ *                      invalid.  Callers drop it before policy: the stack
+ *                      would discard most such packets anyway, and a first
+ *                      fragment too short for its TCP/UDP header (RFC 1858
+ *                      "tiny fragment") would otherwise reach reassembly
+ *                      without its ports ever having been checked.
  */
+#define PARSE_NOT_IP (-1)
 #define PARSE_NONFIRST_FRAG (-2)
+#define PARSE_MALFORMED (-3)
+
+/*
+ * Most IPv6 extension headers ipv6_walk_ext_hdrs walks before giving up on
+ * reaching the upper-layer header (the packet is then PARSE_MALFORMED).
+ * RFC 8200 §4.1 allows each header once (Destination Options twice), so a
+ * well-formed chain is at most 6 headers; 8 leaves slack without letting a
+ * chain of padding headers hide the ports.
+ */
+#define IPV6_MAX_EXT_HDRS 8
+
+/*
+ * Most bytes of IPv6 header + extension header chain the walk accepts; a
+ * longer chain is PARSE_MALFORMED.  Generous for real traffic (an SRv6 Routing
+ * header with 64 segments is 1032 bytes), and TC_PARSE_PULL_LEN is sized from
+ * it so egress can always linearize a chain it would accept.
+ */
+#define IPV6_MAX_HDR_CHAIN 2048
+
+/* Packed ipv6_walk_ext_hdrs() result; see there. */
+_Static_assert(IPV6_MAX_HDR_CHAIN <= 0xfff, "IP6_WALK_OFF_MASK too narrow");
+#define IP6_WALK_OFF_MASK 0xfff /* holds IPV6_MAX_HDR_CHAIN */
+#define IP6_WALK_PROTO_SHIFT 16
+#define IP6_WALK_FRAG (1 << 24)     /* A Fragment header was seen */
+#define IP6_WALK_NONFIRST (1 << 25) /* ... with a non-zero offset */
+/* Largest L3 offset the walk accepts: Ethernet + two VLAN tags is 22. */
+#define IP6_WALK_MAX_L3_OFF 64
+
+/*
+ * Largest L4 header offset the parser returns: an IPv6 header at
+ * IP6_WALK_MAX_L3_OFF with an IPV6_MAX_HDR_CHAIN-byte extension header chain
+ * (IPv4 tops out at 22 + 60).  The SNI and QUIC inspectors bound l4_off by it
+ * for the verifier, so it must cover every offset the parser can produce: a
+ * smaller bound let padding extension headers push the L4 header out of the
+ * inspectors' reach, where the flow skipped SNI rules entirely.
+ */
+#define MAX_L4_OFF (IP6_WALK_MAX_L3_OFF + IPV6_MAX_HDR_CHAIN)
+/* match_sni_in_packet's ClientHello walk caps its offsets at 0x3000; leave
+ * room past MAX_L4_OFF for the TCP header and ClientHello prefix. */
+_Static_assert(MAX_L4_OFF + 0x400 <= 0x3000, "MAX_L4_OFF too close to 0x3000");
 
 /* Flow verdict cache.
  * Generic "decide once per flow, fast-path the rest" primitive.  Used by the
@@ -431,8 +483,9 @@ flow_inspect_key_from_flow_reversed(struct flow_inspect_key *k,
  * would misattribute harvested counters to the wrong rule.
  */
 struct flow_verdict {
-  __u32 action; /* ACTION_PASS or ACTION_DROP */
-  __u32 _pad;
+  __u32 action;       /* ACTION_PASS or ACTION_DROP */
+  __u32 mac_tag;      /* 0, or the flow_mac_tag() of the L2 addresses an SNI/QUIC
+                         verdict was decided for — see flow_mac_tag */
   __u64 timestamp_ns; /* When the verdict was set; part of the entry identity
                          userspace uses to detect in-place replacement */
   __u64 expires_ns;   /* Auto-expire timestamp (0 = never) */
@@ -449,6 +502,72 @@ struct flow_verdict {
                          verdict_harvest.rs) so the per-packet fast path
                          avoids a HASH lookup and two shared atomic adds. */
 }; /* 56 bytes */
+
+/*
+ * MAC binding for SNI / QUIC verdicts.
+ *
+ * Plain policy verdicts that depend on a MAC rule are never cached
+ * (rule_per_packet), but an SNI verdict has to be: only the ClientHello
+ * carries the SNI, so later packets of the flow can get its verdict nowhere
+ * else.  If a MAC rule took part in deciding it (as a candidate, or in the
+ * no-match fallback walk), the verdict holds only for the L2 addresses it was
+ * decided for, so it records a tag of them in mac_tag.  A cache hit from other
+ * MACs is a miss (FV_MAC_MISMATCH): the packet is re-walked for its own MACs
+ * without touching the entry, and if SNI rules apply to it, it is dropped,
+ * since its SNI cannot be known without the ClientHello.
+ *
+ * The tag is a 32-bit keyed hash, not the addresses: the value has 4 spare
+ * bytes, and growing it past 56 B breaks the 128-byte element stride above for
+ * every entry.  The key is a random per-host secret (lazily drawn by the
+ * datapath, in a pinned map so tags survive daemon restarts along with the
+ * cache), so a spoofer cannot pick a colliding MAC; a blind guess matches with
+ * probability 2^-32 per frame.  0 means "not MAC-bound".
+ */
+#define FV_MAC_MISMATCH (-2)
+
+/* The tag key: the map's only element (a __u64, for the 64-bit cmpxchg the
+ * BPF target supports), drawn on first use; never 0 once drawn. */
+static __always_inline __u32 mac_tag_secret_get(void *secret_map) {
+  __u32 zero = 0;
+  __u64 *s = bpf_map_lookup_elem(secret_map, &zero);
+  if (!s)
+    return 0;
+  if (*s == 0)
+    __sync_val_compare_and_swap(s, 0, (__u64)bpf_get_prandom_u32() | 1);
+  return (__u32)*s;
+}
+
+#define MAC_TAG_ROL32(x, k) (((x) << (k)) | ((x) >> (32 - (k))))
+
+/* Keyed tag of a frame's src+dst MAC, never 0 (jhash_3words mixing). */
+static __always_inline __u32 flow_mac_tag(void *secret_map, const __u8 *src,
+                                          const __u8 *dst) {
+  __u32 a, b, c;
+  __builtin_memcpy(&a, src, 4);
+  __builtin_memcpy(&b, src + 4, 2);
+  __builtin_memcpy((__u8 *)&b + 2, dst, 2);
+  __builtin_memcpy(&c, dst + 2, 4);
+  __u32 iv = 0xdeadbeef + 12 + mac_tag_secret_get(secret_map);
+  a += iv;
+  b += iv;
+  c += iv;
+  /* __jhash_final */
+  c ^= b;
+  c -= MAC_TAG_ROL32(b, 14);
+  a ^= c;
+  a -= MAC_TAG_ROL32(c, 11);
+  b ^= a;
+  b -= MAC_TAG_ROL32(a, 25);
+  c ^= b;
+  c -= MAC_TAG_ROL32(b, 16);
+  a ^= c;
+  a -= MAC_TAG_ROL32(c, 4);
+  b ^= a;
+  b -= MAC_TAG_ROL32(a, 14);
+  c ^= b;
+  c -= MAC_TAG_ROL32(b, 24);
+  return c ? c : 1;
+}
 
 #ifdef SURICATA_IPS
 /*
@@ -534,19 +653,24 @@ fib_config_lookup(void *map, __u32 ifindex) {
 }
 
 /*
- * Per-interface default action entry (default_action / tc_default_action
- * ARRAY maps).  Same slot-aliasing scheme as fib_config: slot = ifindex %
- * MAX_INTERFACES, ifindex records the owner, mismatch or zero-initialised
- * slot falls back to ACTION_PASS via default_action_lookup.
+ * Per-interface default action (default_action / tc_default_action HASH
+ * maps), keyed by the raw ifindex.  Deliberately not the fib_config
+ * `ifindex % MAX_INTERFACES` ARRAY scheme: there two interfaces sharing a
+ * slot overwrite each other, which for a security default silently turns
+ * the loser's DROP into PASS.  A hash costs one non-inlined lookup, paid only
+ * on the no-rule-match path (whose verdict is then cached per flow).  A full
+ * map fails the userspace update instead of evicting a sibling.  Keep in
+ * sync with MAX_DEFAULT_ACTION_IFACES in src/types.rs.
  */
+#define MAX_DEFAULT_ACTION_IFACES 256
+
 struct default_action_entry {
   __u32 action;  /* ACTION_PASS / ACTION_DROP */
-  __u32 ifindex; /* raw ifindex that owns this ARRAY slot */
+  __u32 ifindex; /* the key, repeated; checked as a cheap sanity guard */
 } __attribute__((packed));
 
 static __always_inline __u32 default_action_lookup(void *map, __u32 ifindex) {
-  __u32 slot = ifindex % MAX_INTERFACES;
-  const struct default_action_entry *da = bpf_map_lookup_elem(map, &slot);
+  const struct default_action_entry *da = bpf_map_lookup_elem(map, &ifindex);
   if (!da || da->ifindex != ifindex)
     return ACTION_PASS;
   return da->action;
@@ -828,6 +952,18 @@ struct policy_event {
  * QUIC_INSPECT_PAYLOAD_MAX is sized to the minimum RFC 9000 Initial datagram
  * (1200 bytes plus headroom for QUIC header) — sufficient for any ClientHello
  * that fits in a single Initial, and keeps ringbuf / per-CPU memory bounded.
+ *
+ * The event also carries the policy decision inputs, so userspace decides the
+ * flow exactly as the in-kernel TCP SNI path would:
+ *   - cands[0..cand_count): the SNI rules that apply to this flow (interface,
+ *     prefixes, ports, QUIC version and MAC already checked), in the dst
+ *     entry's priority order — the flow's sni_pending[] queue.  The first
+ *     whose pattern matches the SNI decides; its actions are copied here so
+ *     userspace needs no rule-table scan.
+ *   - fallback_action / fallback_rule_id: PASS or DROP for when none of them
+ *     matches (or the ClientHello has no SNI) — see *_sni_no_match_action.
+ *   - mac_tag: non-zero when a MAC rule took part in either, so the verdict
+ *     must be bound to this frame's MACs (see flow_mac_tag).
  */
 #define QUIC_INSPECT_PAYLOAD_MAX 1280
 #define QUIC_INSPECT_MAX_DCID_LEN 20 /* RFC 9000: max DCID length */
@@ -841,9 +977,14 @@ struct quic_inspect_event {
   __u16 payload_off;    /* Offset of UDP payload (QUIC header start) */
   __u16 payload_len;    /* Bytes captured in payload[] */
   __u8 dcid_len;        /* 1..QUIC_INSPECT_MAX_DCID_LEN */
-  __u8 _pad[7];
+  __u8 cand_count;      /* Valid entries in cands[] (1..MAX_L4_RULES) */
+  __u8 _pad[2];
+  __u32 fallback_action; /* ACTION_PASS / ACTION_DROP on no SNI match */
   __u8 dcid[QUIC_INSPECT_MAX_DCID_LEN];
   __u8 payload[QUIC_INSPECT_PAYLOAD_MAX];
+  __u64 fallback_rule_id; /* Rule deciding fallback_action (0 = default) */
+  struct sni_pending_entry cands[MAX_L4_RULES];
+  __u32 mac_tag; /* flow_verdict.mac_tag for the verdict userspace writes */
 } __attribute__((packed));
 
 /* XDP attach modes */
@@ -878,17 +1019,37 @@ struct quic_inspect_event {
   } while (0)
 
 /*
+ * Non-zero if the TCP segment at l4_off carries payload.  l3_end is the
+ * offset from data at which the L3 datagram ends; 0 means unknown (BIG TCP /
+ * jumbogram length 0), counted as payload.  An unreadable TCP header also
+ * counts as payload: the answer settles a flow's SNI verdict, so doubt must
+ * not leave the flow undecided (see *_sni_exhausted_action).
+ */
+static __always_inline int tcp_has_payload(const void *data,
+                                           const void *data_end, __u32 l4_off,
+                                           __u32 l3_end) {
+  if (l3_end == 0 || l4_off > MAX_L4_OFF)
+    return 1;
+  const __u8 *tcp = (const __u8 *)data + l4_off;
+  if ((const void *)(tcp + 13) > data_end)
+    return 1;
+  __u32 tcp_end = l4_off + ((tcp[12] >> 4) & 0xf) * 4;
+  return l3_end > tcp_end;
+}
+
+/*
  * Parse the TLS ClientHello in the TCP payload and match its SNI extension
  * against the given rule.
  *
  * Return values:
  *   1  — SNI found and matches the rule pattern (apply rule action)
  *   0  — packet is not a TLS ClientHello, has no SNI extension, or the packet
- *         is truncated before the SNI can be read (fail-closed: callers should
- *         apply the rule action — non-TLS traffic matching by IP/port gets the
- *         configured action without SNI exemption)
+ *         is truncated before the SNI can be read: the SNI is not proven, so
+ *         the rule does not match.  If the segment carries payload, the
+ *         flow's SNI is settled as "no match" (a ClientHello split across
+ *         segments included) — see *_sni_exhausted_action
  *  -1  — SNI extension found but the hostname does not match the rule pattern
- *         (fail-open: a different site, callers should skip this rule)
+ *         (a different site, callers should skip this rule)
  *
  * Uses a forward packet-pointer walk with an asm barrier (cur4 approach) for
  * the extension scan so the BPF verifier can track the readable-range (r)
@@ -904,8 +1065,9 @@ match_sni_in_packet(void *data, const void *data_end, __u16 l4_off,
   /* Bound l4_off before using it as a variable packet offset.  Without this
    * the BPF verifier tracks var_off as the full __u16 range [0, 65535] and
    * fails to propagate packet-pointer range updates across sibling registers
-   * after bounds checks. */
-  if (l4_off > 512)
+   * after bounds checks.  The parser never produces more than MAX_L4_OFF, so
+   * this never rejects a parsed packet. */
+  if (l4_off > MAX_L4_OFF)
     return 0;
   __u32 off = l4_off;
 
@@ -1173,6 +1335,16 @@ struct mac_rule_entry {
 } __attribute__((packed));
 
 /*
+ * The packet's L2 addresses, copied to the stack so they can be handed to
+ * the (global) per-rule lookup predicate in one pointer argument.  Stack only;
+ * not a map value.
+ */
+struct pkt_macs {
+  __u8 src[6];
+  __u8 dst[6];
+};
+
+/*
  * L4 match rule — terminal entry at the bottom of the two-level LPM lookup.
  * Contains match criteria (protocol, ports) and the ordered policy actions.
  * sni_match_type != SNI_MATCH_NONE triggers the SNI tail call path.
@@ -1239,8 +1411,8 @@ static __always_inline int match_l4(const struct flow_key *pkt,
  * any address.  Callers guard with `rule->mac_match_flags != 0` before
  * doing the sidecar map lookup, so the common no-MAC case has zero overhead.
  *
- * Marked __always_inline so it is inlined into the __noinline lookup_policy_v2
- * / tc_lookup_policy_v2 subprograms, where the pointer types are known.
+ * Marked __always_inline so it is inlined into the check_mac_rule_xdp /
+ * check_mac_rule_tc subprograms, where the pointer types are known.
  */
 static __always_inline int match_mac(const __u8 *pkt_src, const __u8 *pkt_dst,
                                      __u8 mac_match_flags,
@@ -1320,162 +1492,307 @@ static __always_inline int match_quic_version(__u16 pkt_flags,
 }
 
 /*
- * Parse L3 and L4 headers and populate the flow key.
+ * Result bits of the *_lookup_rule_matches predicates.
+ *
+ * RULE_MATCHES:   the rule applies to this packet.
+ * RULE_PER_PACKET: whether it applies was decided by something the verdict
+ *                 cache key (5-tuple + ifindex) does not carry, so a verdict
+ *                 the rule took part in must not be cached for the flow.
+ */
+#define RULE_MATCHES 1
+#define RULE_PER_PACKET 2
+/* RULE_MAC_BOUND: the rule's MAC criteria were checked against the packet
+ * (implies RULE_PER_PACKET), so a verdict it took part in can only be cached
+ * bound to the packet's MACs (see flow_mac_tag). */
+#define RULE_MAC_BOUND 4
+
+/*
+ * Does this rule's say in the verdict depend on per-packet state outside the
+ * verdict cache key?  l4_ok / quic_ok are match_l4 / match_quic_version for
+ * the packet.  A rule that fails match_l4 is decided by the 5-tuple alone, so
+ * it never does.  Past that:
+ *
+ *   - MAC criteria, matched or not: L2 addresses can differ per packet on one
+ *     5-tuple (the case MAC rules exist for is a host spoofing another's IP),
+ *     so a cached verdict would apply one MAC's decision to every MAC.
+ *   - a QUIC version the packet fails: a non-QUIC datagram (or a short-header
+ *     one, which carries no version) on the flow would cache a verdict the
+ *     rule took no part in, and a later Initial would ride it past the rule.
+ *     A QUIC version that *matches* is cacheable, and has to be: short-header
+ *     packets can only get the rule's verdict from the cache seeded by the
+ *     flow's long-header packets.
+ */
+static __always_inline int rule_per_packet(int l4_ok, int quic_ok,
+                                           __u8 mac_match_flags) {
+  return l4_ok && (mac_match_flags || !quic_ok);
+}
+
+/*
+ * End of an IPv6 packet's L3 payload, as an offset from its IPv6 header.
+ * payload_len bounds the header chain and L4 size checks, as tot_len does for
+ * IPv4 (Ethernet padding can make data_end overshoot the packet).
+ * payload_len 0 is a jumbogram or an IPv6 BIG TCP GSO packet: fall back to
+ * data_end alone.  At most 40 + 65535, so offsets stay verifier-bounded.
+ */
+static __always_inline __u32 ipv6_l3_end(const struct ipv6hdr *ip6h) {
+  __u32 pl_len = bpf_ntohs(ip6h->payload_len);
+  return (__u32)sizeof(*ip6h) + (pl_len ? pl_len : 0xffff);
+}
+
+static __always_inline int ipv6_is_ext_hdr(__u8 nexthdr) {
+  return nexthdr == IPPROTO_HOPOPTS || nexthdr == IPPROTO_ROUTING ||
+         nexthdr == IPPROTO_FRAGMENT || nexthdr == IPPROTO_DSTOPTS ||
+         nexthdr == IPPROTO_AH;
+}
+
+/*
+ * Walk an IPv6 packet's extension header chain to its upper-layer header.
+ *
+ * The set walked is the one the kernel skips (ipv6_ext_hdr): Hop-by-Hop,
+ * Routing, Fragment, Destination Options and AH.  Stopping at the first one
+ * would leave the flow key's protocol as the extension header and its ports
+ * 0, so port rules would never see the flow.  ESP and No Next Header end the
+ * chain: what follows is opaque, and they match as protocol 50 / 59 with no
+ * ports.
+ *
+ * Returns PARSE_MALFORMED for a truncated chain, one that runs past
+ * payload_len (a first fragment must carry the whole chain, RFC 8200 §4.5),
+ * or one longer than IPV6_MAX_EXT_HDRS headers / IPV6_MAX_HDR_CHAIN bytes:
+ * the upper-layer header was never reached, so fail closed.  Otherwise a
+ * non-negative packed result: the upper-layer header's offset from the IPv6
+ * header (IP6_WALK_OFF_MASK), its protocol (<< IP6_WALK_PROTO_SHIFT), and
+ * IP6_WALK_FRAG / IP6_WALK_NONFIRST.  For a non-first fragment the protocol
+ * is the fragment header's Next Header and the offset is meaningless.
+ *
+ * Called only from the global *_ipv6_ext_walk functions.  The verifier checks
+ * a global function once, on its own, and sees its return value as an
+ * unknown scalar.  Walked inline in the parser, each loop exit returned a
+ * different offset range, and the rest of every calling program was
+ * re-verified once per exit (~4k insns per header, per call site).  Packed
+ * into the return value rather than written through a pointer because older
+ * verifiers don't invalidate caller stack a global function writes to.
+ */
+static __always_inline int ipv6_walk_ext_hdrs(void *data, const void *data_end,
+                                              __u32 l3_off) {
+  if (l3_off > IP6_WALK_MAX_L3_OFF)
+    return PARSE_MALFORMED;
+  struct ipv6hdr *ip6h = (void *)((__u8 *)data + l3_off);
+  if ((void *)(ip6h + 1) > data_end)
+    return PARSE_MALFORMED;
+
+  __u32 l3_end = ipv6_l3_end(ip6h);
+  __u32 hdr_off = sizeof(*ip6h);
+  __u8 nexthdr = ip6h->nexthdr;
+  int flags = 0;
+
+  for (int i = 0; i < IPV6_MAX_EXT_HDRS; i++) {
+    if (!ipv6_is_ext_hdr(nexthdr))
+      break;
+
+    /* Every extension header is at least 8 bytes (AH: 12) and opens with
+     * Next Header and a length byte; the fragment header is a fixed 8. */
+    __u8 *ext = (__u8 *)ip6h + hdr_off;
+    if ((void *)(ext + 8) > data_end)
+      return PARSE_MALFORMED;
+
+    __u32 ext_len;
+    if (nexthdr == IPPROTO_FRAGMENT) {
+      struct ipv6_frag_hdr *fraghdr = (void *)ext;
+      /* The presence of the header means the datagram is fragmented: mark
+       * every fragment so every event shows the 'F' flag. */
+      flags |= IP6_WALK_FRAG;
+      /* Fragment offset in bits 15:3; non-zero → not the first fragment.
+       * No upper-layer header follows: match on protocol alone. */
+      if (bpf_ntohs(fraghdr->frag_off) >> 3)
+        return ((int)fraghdr->nexthdr << IP6_WALK_PROTO_SHIFT) | flags |
+               IP6_WALK_NONFIRST;
+      ext_len = sizeof(struct ipv6_frag_hdr);
+    } else if (nexthdr == IPPROTO_AH) {
+      ext_len = ((__u32)ext[1] + 2) * 4; /* RFC 4302: 4-octet units - 2 */
+    } else {
+      ext_len = ((__u32)ext[1] + 1) * 8; /* RFC 8200: 8-octet units - 1 */
+    }
+
+    nexthdr = ext[0];
+    hdr_off += ext_len;
+    if (hdr_off > l3_end || hdr_off > IPV6_MAX_HDR_CHAIN)
+      return PARSE_MALFORMED;
+  }
+
+  if (ipv6_is_ext_hdr(nexthdr))
+    return PARSE_MALFORMED;
+  return (int)hdr_off | ((int)nexthdr << IP6_WALK_PROTO_SHIFT) | flags;
+}
+
+/*
+ * Parse IPv4 / IPv6 L3 and L4 headers and populate the flow key.
  *
  * data / data_end : packet bounds (void * for BPF-to-BPF call compatibility).
- * l3_hdr          : pointer to the first byte of the L3 header.
- * l3_off          : scalar byte offset of l3_hdr from the packet start — used
- *                   to compute L4 offsets without pkt() pointer subtraction.
- * eth_proto       : EtherType of the L3 payload (ETH_P_IP or ETH_P_IPV6).
+ * l3_off          : scalar byte offset of the L3 header from the packet start —
+ *                   used to compute L4 offsets without pkt() pointer
+ *                   subtraction.
+ * ip6_walk        : (IPv6) the result of ipv6_walk_ext_hdrs() on this packet,
+ *                   via the program's global *_ipv6_ext_walk.
  * key             : flow key to populate; caller must zero it beforehand.
  *
  * Returns the byte offset of the L4 header on success, PARSE_NONFIRST_FRAG
- * for non-first fragments, or -1 on error / unsupported EtherType.
+ * for non-first fragments, or PARSE_MALFORMED for a truncated or invalid
+ * L3/L4 header.  The caller dispatches on EtherType (PARSE_NOT_IP otherwise).
  *
  * __noinline keeps callers (parse_packet, tc_parse_packet) within the LLVM
  * BPF branch-offset limit.
  */
-static __noinline int parse_l3l4(void *data, const void *data_end, int l3_off,
-                                 __u16 eth_proto, struct flow_key *key) {
+static __noinline int parse_ipv4(void *data, const void *data_end, int l3_off,
+                                 struct flow_key *key) {
   void *l3_hdr = (__u8 *)data + l3_off;
+  struct iphdr *iph = l3_hdr;
+  if ((void *)(iph + 1) > data_end)
+    return PARSE_MALFORMED;
 
-  if (eth_proto == ETH_P_IP) {
-    struct iphdr *iph = l3_hdr;
-    if ((void *)(iph + 1) > data_end)
-      return -1;
+  key->af = AF_INET;
+  key->saddr4 = iph->saddr;
+  key->daddr4 = iph->daddr;
+  key->protocol = iph->protocol;
 
-    key->af = AF_INET;
-    key->saddr4 = iph->saddr;
-    key->daddr4 = iph->daddr;
-    key->protocol = iph->protocol;
+  __u32 iph_len = iph->ihl * 4;
+  if (iph_len < sizeof(*iph))
+    return PARSE_MALFORMED;
 
-    __u32 iph_len = iph->ihl * 4;
-    if (iph_len < sizeof(*iph))
-      return -1;
-
-    /* Use tot_len (not data_end) for L4 size checks: Ethernet pads frames to
-     * a 60-byte minimum, so data_end can be larger than the actual IP payload,
-     * making truncated L4 headers appear in-bounds when they are not. */
-    __u32 ip_tot_len = bpf_ntohs(iph->tot_len);
+  /* Use tot_len (not data_end) for L4 size checks: Ethernet pads frames to
+   * a 60-byte minimum, so data_end can be larger than the actual IP payload,
+   * making truncated L4 headers appear in-bounds when they are not.
+   *
+   * tot_len 0 is an IPv4 BIG TCP GSO packet on egress (its >64K length
+   * lives only in skb->len): fall back to the data_end checks below.  The
+   * stack discards a tot_len-0 packet on receive, so it can't smuggle a
+   * tiny fragment past the L4 size checks into reassembly. */
+  __u32 ip_tot_len = bpf_ntohs(iph->tot_len);
+  __u32 l4_len = 0xffff;
+  if (ip_tot_len != 0) {
     if (ip_tot_len < iph_len)
-      return -1;
-    __u32 l4_len = ip_tot_len - iph_len;
-
-    void *l4_hdr = (__u8 *)iph + iph_len;
-    /* Pure scalar arithmetic — avoids pkt() pointer subtraction that the BPF
-     * verifier rejects when zero-extended via <<= 32. */
-    int l4_off = l3_off + (__s32)iph_len;
-
-    /* IPv4 fragment detection.
-     * Non-zero IP_OFFSET means a non-first fragment (no L4 header).
-     * IP_MF set with offset==0 means the first fragment (L4 header present). */
-    __u16 frag_info = bpf_ntohs(iph->frag_off);
-    if (frag_info & IP_OFFSET) {
-      key->flags |= FLOW_FLAG_FRAGMENT;
-      return PARSE_NONFIRST_FRAG;
-    }
-    if (frag_info & IP_MF)
-      key->flags |= FLOW_FLAG_FRAGMENT;
-
-    if (key->protocol == IPPROTO_TCP) {
-      if (l4_len < sizeof(struct tcphdr))
-        return -1;
-      struct tcphdr *tcph = l4_hdr;
-      if ((void *)(tcph + 1) > data_end)
-        return -1;
-      key->sport = bpf_ntohs(tcph->source);
-      key->dport = bpf_ntohs(tcph->dest);
-    } else if (key->protocol == IPPROTO_UDP) {
-      if (l4_len < sizeof(struct udphdr))
-        return -1;
-      struct udphdr *udph = l4_hdr;
-      if ((void *)(udph + 1) > data_end)
-        return -1;
-      key->sport = bpf_ntohs(udph->source);
-      key->dport = bpf_ntohs(udph->dest);
-      /* QUIC detection: read first bytes of UDP payload.
-       * Temporary variable avoids taking address of packed struct member. */
-      __u16 f = key->flags;
-      __u32 pay_off = (__u32)l4_off + (__u32)sizeof(struct udphdr);
-      parse_quic_flags(data, data_end, pay_off, &f);
-      key->flags = f;
-    } else if (key->protocol == IPPROTO_ICMP) {
-      if (l4_len < sizeof(struct icmphdr))
-        return -1;
-      struct icmphdr *icmph = l4_hdr;
-      if ((void *)(icmph + 1) > data_end)
-        return -1;
-      /* Use ICMP type/code as pseudo-ports for rule matching. */
-      key->sport = (__u16)icmph->type;
-      key->dport = (__u16)icmph->code;
-    }
-    /* Other protocols: ports remain 0 */
-    return l4_off;
-
-  } else if (eth_proto == ETH_P_IPV6) {
-    struct ipv6hdr *ip6h = l3_hdr;
-    if ((void *)(ip6h + 1) > data_end)
-      return -1;
-
-    key->af = AF_INET6;
-    __builtin_memcpy(key->saddr6, &ip6h->saddr, 16);
-    __builtin_memcpy(key->daddr6, &ip6h->daddr, 16);
-    key->protocol = ip6h->nexthdr;
-
-    void *l4_hdr = (void *)(ip6h + 1);
-    int l4_off = l3_off + (__s32)sizeof(*ip6h);
-
-    /* Handle IPv6 fragment extension header (Next Header = 44).
-     * The presence of the header means the datagram is fragmented; mark the
-     * flow key for all fragments so every event shows the 'F' flag. */
-    if (key->protocol == IPPROTO_FRAGMENT) {
-      struct ipv6_frag_hdr *fraghdr = l4_hdr;
-      if ((void *)(fraghdr + 1) > data_end)
-        return -1;
-
-      key->protocol = fraghdr->nexthdr;
-      __u16 frag_off_val = bpf_ntohs(fraghdr->frag_off);
-
-      l4_hdr = (void *)(fraghdr + 1);
-      l4_off += (__s32)sizeof(struct ipv6_frag_hdr);
-
-      key->flags |= FLOW_FLAG_FRAGMENT;
-
-      /* Fragment offset in bits 15:3; non-zero → not the first fragment. */
-      if (frag_off_val >> 3)
-        return PARSE_NONFIRST_FRAG;
-    }
-
-    /* TODO: Handle other IPv6 extension headers */
-
-    if (key->protocol == IPPROTO_TCP) {
-      struct tcphdr *tcph = l4_hdr;
-      if ((void *)(tcph + 1) > data_end)
-        return -1;
-      key->sport = bpf_ntohs(tcph->source);
-      key->dport = bpf_ntohs(tcph->dest);
-    } else if (key->protocol == IPPROTO_UDP) {
-      struct udphdr *udph = l4_hdr;
-      if ((void *)(udph + 1) > data_end)
-        return -1;
-      key->sport = bpf_ntohs(udph->source);
-      key->dport = bpf_ntohs(udph->dest);
-      __u16 f = key->flags;
-      __u32 pay_off = (__u32)l4_off + (__u32)sizeof(struct udphdr);
-      parse_quic_flags(data, data_end, pay_off, &f);
-      key->flags = f;
-    } else if (key->protocol == IPPROTO_ICMPV6) {
-      struct icmp6hdr *icmp6h = l4_hdr;
-      if ((void *)(icmp6h + 1) > data_end)
-        return -1;
-      key->sport = (__u16)icmp6h->icmp6_type;
-      key->dport = (__u16)icmp6h->icmp6_code;
-    }
-    return l4_off;
+      return PARSE_MALFORMED;
+    l4_len = ip_tot_len - iph_len;
   }
 
-  /* Non-IP traffic */
-  return -1;
+  void *l4_hdr = (__u8 *)iph + iph_len;
+  /* Pure scalar arithmetic — avoids pkt() pointer subtraction that the BPF
+   * verifier rejects when zero-extended via <<= 32. */
+  int l4_off = l3_off + (__s32)iph_len;
+
+  /* IPv4 fragment detection.
+   * Non-zero IP_OFFSET means a non-first fragment (no L4 header).
+   * IP_MF set with offset==0 means the first fragment (L4 header present). */
+  __u16 frag_info = bpf_ntohs(iph->frag_off);
+  if (frag_info & IP_OFFSET) {
+    key->flags |= FLOW_FLAG_FRAGMENT;
+    return PARSE_NONFIRST_FRAG;
+  }
+  if (frag_info & IP_MF)
+    key->flags |= FLOW_FLAG_FRAGMENT;
+
+  if (key->protocol == IPPROTO_TCP) {
+    if (l4_len < sizeof(struct tcphdr))
+      return PARSE_MALFORMED;
+    struct tcphdr *tcph = l4_hdr;
+    if ((void *)(tcph + 1) > data_end)
+      return PARSE_MALFORMED;
+    key->sport = bpf_ntohs(tcph->source);
+    key->dport = bpf_ntohs(tcph->dest);
+  } else if (key->protocol == IPPROTO_UDP) {
+    if (l4_len < sizeof(struct udphdr))
+      return PARSE_MALFORMED;
+    struct udphdr *udph = l4_hdr;
+    if ((void *)(udph + 1) > data_end)
+      return PARSE_MALFORMED;
+    key->sport = bpf_ntohs(udph->source);
+    key->dport = bpf_ntohs(udph->dest);
+    /* QUIC detection: read first bytes of UDP payload.
+     * Temporary variable avoids taking address of packed struct member. */
+    __u16 f = key->flags;
+    __u32 pay_off = (__u32)l4_off + (__u32)sizeof(struct udphdr);
+    parse_quic_flags(data, data_end, pay_off, &f);
+    key->flags = f;
+  } else if (key->protocol == IPPROTO_ICMP) {
+    if (l4_len < sizeof(struct icmphdr))
+      return PARSE_MALFORMED;
+    struct icmphdr *icmph = l4_hdr;
+    if ((void *)(icmph + 1) > data_end)
+      return PARSE_MALFORMED;
+    /* Use ICMP type/code as pseudo-ports for rule matching. */
+    key->sport = (__u16)icmph->type;
+    key->dport = (__u16)icmph->code;
+  }
+  /* Other protocols: ports remain 0 */
+  return l4_off;
+}
+
+static __noinline int parse_ipv6(void *data, const void *data_end, int l3_off,
+                                 int ip6_walk, struct flow_key *key) {
+  void *l3_hdr = (__u8 *)data + l3_off;
+  struct ipv6hdr *ip6h = l3_hdr;
+  if ((void *)(ip6h + 1) > data_end)
+    return PARSE_MALFORMED;
+
+  key->af = AF_INET6;
+  __builtin_memcpy(key->saddr6, &ip6h->saddr, 16);
+  __builtin_memcpy(key->daddr6, &ip6h->daddr, 16);
+  /* The extension header chain was walked by the caller's global
+   * *_ipv6_ext_walk (see ipv6_walk_ext_hdrs): unpack its result. */
+  if (ip6_walk < 0)
+    return PARSE_MALFORMED;
+  key->protocol = (__u8)(ip6_walk >> IP6_WALK_PROTO_SHIFT);
+  if (ip6_walk & IP6_WALK_FRAG)
+    key->flags |= FLOW_FLAG_FRAGMENT;
+  if (ip6_walk & IP6_WALK_NONFIRST)
+    return PARSE_NONFIRST_FRAG;
+
+  /* The walker guarantees 40 <= hdr_off <= min(IPV6_MAX_HDR_CHAIN, l3_end);
+   * the checks give the verifier the bounds (the global function's return
+   * value is an unknown scalar).  The mask bounds hdr_off where it is
+   * extracted: clang may form the l4_hdr pointer before the compares, and a
+   * pointer with a 16-bit variable offset gets no range from the data_end
+   * checks on older verifiers (6.12 seen). */
+  __u32 hdr_off = (__u32)ip6_walk & IP6_WALK_OFF_MASK;
+  if (hdr_off > IPV6_MAX_HDR_CHAIN)
+    return PARSE_MALFORMED;
+  __u32 l3_end = ipv6_l3_end(ip6h);
+  if (hdr_off > l3_end)
+    return PARSE_MALFORMED;
+
+  void *l4_hdr = (__u8 *)ip6h + hdr_off;
+  int l4_off = l3_off + (__s32)hdr_off;
+  __u32 l4_len = l3_end - hdr_off;
+
+  if (key->protocol == IPPROTO_TCP) {
+    if (l4_len < sizeof(struct tcphdr))
+      return PARSE_MALFORMED;
+    struct tcphdr *tcph = l4_hdr;
+    if ((void *)(tcph + 1) > data_end)
+      return PARSE_MALFORMED;
+    key->sport = bpf_ntohs(tcph->source);
+    key->dport = bpf_ntohs(tcph->dest);
+  } else if (key->protocol == IPPROTO_UDP) {
+    if (l4_len < sizeof(struct udphdr))
+      return PARSE_MALFORMED;
+    struct udphdr *udph = l4_hdr;
+    if ((void *)(udph + 1) > data_end)
+      return PARSE_MALFORMED;
+    key->sport = bpf_ntohs(udph->source);
+    key->dport = bpf_ntohs(udph->dest);
+    __u16 f = key->flags;
+    __u32 pay_off = (__u32)l4_off + (__u32)sizeof(struct udphdr);
+    parse_quic_flags(data, data_end, pay_off, &f);
+    key->flags = f;
+  } else if (key->protocol == IPPROTO_ICMPV6) {
+    if (l4_len < sizeof(struct icmp6hdr))
+      return PARSE_MALFORMED;
+    struct icmp6hdr *icmp6h = l4_hdr;
+    if ((void *)(icmp6h + 1) > data_end)
+      return PARSE_MALFORMED;
+    key->sport = (__u16)icmp6h->icmp6_type;
+    key->dport = (__u16)icmp6h->icmp6_code;
+  }
+  return l4_off;
 }
 
 /*

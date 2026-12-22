@@ -245,7 +245,12 @@ impl EventStore {
     /// stamp it once per batch rather than per-event to keep overhead minimal.
     /// Events with malformed IP payloads are skipped (they should never
     /// survive [`super::types::parse_policy_event`]).
-    pub fn insert_batch(&self, tenant_id: i64, events: &[PolicyEvent], received_at_ns: i64) -> InsertStats {
+    pub fn insert_batch(
+        &self,
+        tenant_id: i64,
+        events: &[PolicyEvent],
+        received_at_ns: i64,
+    ) -> InsertStats {
         let mut stats = InsertStats::default();
         if events.is_empty() {
             return stats;
@@ -396,7 +401,11 @@ mod tests {
     #[test]
     fn insert_then_list_round_trips() {
         let store = EventStore::new();
-        let stats = store.insert_batch(TENANT, &[evt(1000, Action::Drop), evt(2000, Action::Log)], 0);
+        let stats = store.insert_batch(
+            TENANT,
+            &[evt(1000, Action::Drop), evt(2000, Action::Log)],
+            0,
+        );
         assert_eq!(stats.inserted, 2);
         assert_eq!(stats.evicted, 0);
         let rows = store.list(TENANT, &EventFilter::default(), 10);

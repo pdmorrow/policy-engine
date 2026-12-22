@@ -63,6 +63,11 @@ impl Permission {
         &self.verb
     }
 
+    /// The `resource:verb` form, as stored in `role_permissions`.
+    pub fn as_string(&self) -> String {
+        format!("{}:{}", self.resource, self.verb)
+    }
+
     /// True when `self` (a grant from the DB) satisfies `required` (the
     /// guard literal). `*` matches in either position.
     pub fn satisfies(&self, required: &Permission) -> bool {
@@ -145,6 +150,23 @@ impl Principal {
 
     pub fn permissions(&self) -> &HashSet<Permission> {
         &self.permissions
+    }
+
+    /// The members of `perms` this principal does not itself hold, sorted,
+    /// as `resource:verb` strings. Empty means the principal covers all of
+    /// them. Wildcards in `perms` are only covered by an equal-or-broader
+    /// wildcard (a `rule:*` grant needs `rule:*` or `*:*`, not `rule:write`),
+    /// which is exactly [`Permission::satisfies`] with the grant as the
+    /// requirement. Used to stop IAM writers handing out — directly, or by
+    /// taking over a more privileged operator — permissions they lack.
+    pub fn uncovered(&self, perms: &HashSet<Permission>) -> Vec<String> {
+        let mut out: Vec<String> = perms
+            .iter()
+            .filter(|p| !self.allows(p))
+            .map(Permission::as_string)
+            .collect();
+        out.sort();
+        out
     }
 
     /// Filter helper for resolvers that take a `node_id`: returns true when
@@ -281,7 +303,9 @@ impl RbacStore {
         rows_to_perms(&rows)
     }
 
-    async fn permissions_for_operator(&self, operator_id: i64) -> Result<HashSet<Permission>> {
+    /// Union of the permissions on the operator's role bindings, ignoring
+    /// whether the operator is disabled.
+    pub async fn permissions_for_operator(&self, operator_id: i64) -> Result<HashSet<Permission>> {
         let rows = sqlx::query(
             r#"
             SELECT DISTINCT rp.permission
@@ -393,6 +417,21 @@ impl RbacStore {
         Ok(rows)
     }
 
+    /// Whether `operator_id` belongs to `tenant_id`, i.e. holds at least one
+    /// role binding there. Operators are global rows, so tenant membership is
+    /// derived from role bindings. An operator with no bindings at all belongs
+    /// to the default tenant (1) — the same rule login uses to pick the
+    /// session tenant. Used to tenant-gate IAM mutations that target an
+    /// operator by id.
+    pub async fn operator_in_tenant(&self, operator_id: i64, tenant_id: i64) -> Result<bool> {
+        let tenants = self.operator_tenant_ids(operator_id).await?;
+        Ok(if tenants.is_empty() {
+            tenant_id == 1
+        } else {
+            tenants.contains(&tenant_id)
+        })
+    }
+
     /// All roles in a tenant. Used by IAM `roles` query so the UI can render
     /// a role-picker without leaking other tenants' custom roles.
     pub async fn list_roles(&self, tenant_id: i64) -> Result<Vec<RoleRow>> {
@@ -418,6 +457,20 @@ impl RbacStore {
                 description: r.try_get("description")?,
                 built_in: built_in != 0,
             });
+        }
+        Ok(out)
+    }
+
+    /// Union of the permissions attached to `role_ids`.
+    pub async fn permissions_for_roles(&self, role_ids: &[i64]) -> Result<HashSet<Permission>> {
+        let mut out = HashSet::new();
+        for rid in role_ids {
+            let rows = sqlx::query("SELECT permission FROM role_permissions WHERE role_id = ?")
+                .bind(rid)
+                .fetch_all(&self.pool)
+                .await
+                .context("load role permissions")?;
+            out.extend(rows_to_perms(&rows)?);
         }
         Ok(out)
     }
@@ -810,6 +863,29 @@ impl Guard for Require {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn perms(list: &[&'static str]) -> HashSet<Permission> {
+        list.iter().map(|s| Permission::new(s)).collect()
+    }
+
+    #[test]
+    fn uncovered_respects_wildcards() {
+        let p = Principal::from_test_parts(perms(&["rule:write", "iam:*"]));
+        assert!(p
+            .uncovered(&perms(&["rule:write", "iam:write", "iam:*"]))
+            .is_empty());
+        // A narrower grant never covers a wildcard one.
+        assert_eq!(p.uncovered(&perms(&["rule:*"])), vec!["rule:*"]);
+        assert_eq!(p.uncovered(&perms(&["*:write"])), vec!["*:write"]);
+        assert_eq!(
+            p.uncovered(&perms(&["*:*", "node:read", "iam:read"])),
+            vec!["*:*", "node:read"]
+        );
+        let admin = Principal::from_test_parts(perms(&["*:*"]));
+        assert!(admin
+            .uncovered(&perms(&["*:*", "rule:*", "x:y"]))
+            .is_empty());
+    }
 
     #[test]
     fn permission_parse_round_trip() {

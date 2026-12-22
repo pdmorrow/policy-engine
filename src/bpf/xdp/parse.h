@@ -4,8 +4,21 @@
 #pragma once
 
 /*
+ * Global so the verifier checks the IPv6 extension header walk once, on its
+ * own, and its result is an unknown scalar to the caller (see
+ * ipv6_walk_ext_hdrs for why that matters).
+ */
+__noinline int xdp_ipv6_ext_walk(struct xdp_md *ctx, __u32 l3_off) {
+  if (!ctx)
+    return PARSE_MALFORMED;
+  return ipv6_walk_ext_hdrs((void *)(long)ctx->data,
+                            (void *)(long)ctx->data_end, l3_off);
+}
+
+/*
  * Parse packet and extract 5-tuple flow key.
- * Returns L4 header byte offset from start of packet on success, -1 on error.
+ * Returns L4 header byte offset from start of packet on success, or one of
+ * PARSE_NOT_IP / PARSE_NONFIRST_FRAG / PARSE_MALFORMED (see policy_common.h).
  */
 static __always_inline int parse_packet(const struct xdp_md *ctx,
                                         struct flow_key *key, int l3_off,
@@ -16,7 +29,13 @@ static __always_inline int parse_packet(const struct xdp_md *ctx,
   /* Use data (void *) not ctx->data (__u32): loading ctx->data gives a pkt()
    * register and (ctx->data + l3_off) forces a <<= 32 zero-extension that the
    * BPF verifier rejects on packet pointers. */
-  return parse_l3l4(data, data_end, l3_off, eth_proto, key);
+  if (eth_proto == ETH_P_IP)
+    return parse_ipv4(data, data_end, l3_off, key);
+  if (eth_proto == ETH_P_IPV6) {
+    int ip6_walk = xdp_ipv6_ext_walk((struct xdp_md *)ctx, (__u32)l3_off);
+    return parse_ipv6(data, data_end, l3_off, ip6_walk, key);
+  }
+  return PARSE_NOT_IP;
 }
 
 /*

@@ -68,6 +68,9 @@ aes = "0.8"
 hkdf = "0.12"
 sha2 = "0.10"
 
+# Constant-time API token comparison (auth_middleware)
+subtle = "2.5"
+
 [dev-dependencies]
 mockall = "0.12"
 tokio-test = "0.4"

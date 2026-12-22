@@ -26,7 +26,7 @@ fn make_key(saddr: [u8; 4], daddr: [u8; 4], sport: u16, dport: u16) -> FlowVerdi
 fn make_drop_verdict() -> FlowVerdict {
     FlowVerdict {
         action: PolicyAction::Drop as u32,
-        _pad: 0,
+        mac_tag: 0,
         timestamp_ns: 1,
         expires_ns: 0,
         packets: 0,

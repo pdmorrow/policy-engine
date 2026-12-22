@@ -46,6 +46,11 @@ pub mod tail_call_features {
 /// MAX_INTERFACES`).  Keep in sync with MAX_INTERFACES in policy_common.h.
 pub const MAX_INTERFACES: u32 = 16;
 
+/// Capacity of the default_action / tc_default_action HASH maps (keyed by raw
+/// ifindex, so no slot aliasing).  Keep in sync with MAX_DEFAULT_ACTION_IFACES
+/// in policy_common.h.
+pub const MAX_DEFAULT_ACTION_IFACES: u32 = 256;
+
 /// Local endpoint of the inspect veth pair (TC clone-redirect target).
 pub const INSPECT_VETH_LOCAL: &str = "pe-inspect0";
 /// Peer endpoint of the inspect veth pair (Suricata listens here).
@@ -70,8 +75,10 @@ pub const MAX_DST_ENTRIES_PER_GROUP: u32 = 512;
 /// Maximum L4 rules stored at each destination LPM leaf
 pub const MAX_L4_RULES: usize = 8;
 
-/// Maximum ancestor walk depth per LPM level
-pub const MAX_LPM_ANCESTORS: usize = 8;
+/// Maximum ancestor walk depth per LPM level (MAX_LPM_ANCESTORS in
+/// policy_common.h): the data plane visits at most this many nested prefixes
+/// per trie, so rules nesting deeper are refused when added.
+pub const MAX_LPM_ANCESTORS: usize = 6;
 
 /// Dispatcher slot for the built-in TLS SNI inspection tail call program (XDP ingress)
 pub const XDP_DISPATCHER_SNI_SLOT: u32 = 0;
@@ -233,9 +240,9 @@ impl FibConfig {
 unsafe impl plain::Plain for FibConfig {}
 
 /// Per-interface default action entry (must match struct default_action_entry
-/// in policy_common.h).  Same ARRAY slot-aliasing scheme as FibConfig:
-/// slot = ifindex % MAX_INTERFACES, `ifindex` records the owner, and the BPF
-/// side falls back to ACTION_PASS on a mismatched or zero-initialised slot.
+/// in policy_common.h).  The value of a HASH map keyed by the raw ifindex;
+/// `ifindex` repeats the key and the BPF side falls back to ACTION_PASS on a
+/// missing or mismatched entry.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct DefaultActionEntry {
@@ -531,7 +538,9 @@ unsafe impl plain::Plain for FlowVerdictKey {}
 #[derive(Clone, Copy, Default)]
 pub struct FlowVerdict {
     pub action: u32,
-    pub _pad: u32,
+    /// 0, or the keyed tag of the L2 addresses an SNI/QUIC verdict was decided
+    /// for (`flow_mac_tag` in policy_common.h): frames from other MACs miss it.
+    pub mac_tag: u32,
     pub timestamp_ns: u64,
     pub expires_ns: u64,
     pub packets: u64,
@@ -557,6 +566,7 @@ impl fmt::Debug for FlowVerdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FlowVerdict")
             .field("action", &PolicyAction::from(self.action))
+            .field("mac_tag", &self.mac_tag)
             .field("timestamp_ns", &self.timestamp_ns)
             .field("expires_ns", &self.expires_ns)
             .field("packets", &self.packets)
@@ -1087,6 +1097,31 @@ pub struct RuleAction {
     pub _pad2: u16,
     /// Action parameter (e.g., rate-limit interval in nanoseconds for LOG; 0 = no limit)
     pub param: u64,
+}
+
+/// Mirror of `struct sni_pending_entry` in policy_common.h: an SNI rule the
+/// data plane queued for a flow, with its action list.  Carried (in priority
+/// order) by `quic_inspect_event.cands[]`.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub struct SniPendingEntry {
+    pub rule_id: u64,
+    /// Valid entries in `actions[]`
+    pub num_actions: u8,
+    pub _pad: [u8; 7],
+    pub actions: [RuleAction; MAX_ACTIONS_PER_RULE as usize],
+}
+
+const _: () = assert!(std::mem::size_of::<SniPendingEntry>() == 80);
+
+impl std::fmt::Debug for SniPendingEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (rule_id, num_actions) = (self.rule_id, self.num_actions);
+        f.debug_struct("SniPendingEntry")
+            .field("rule_id", &rule_id)
+            .field("num_actions", &num_actions)
+            .finish_non_exhaustive()
+    }
 }
 
 /// L4 Protocol
@@ -2475,7 +2510,7 @@ mod tests {
         fn flow_verdict_debug() {
             let v = FlowVerdict {
                 action: PolicyAction::Drop as u32,
-                _pad: 0,
+                mac_tag: 0,
                 timestamp_ns: 12345,
                 expires_ns: 99999,
                 packets: 5,
@@ -2562,13 +2597,24 @@ mod tests {
         }
 
         /// Guards the layout contract with struct fib_config /
-        /// struct default_action_entry in policy_common.h (ARRAY map values;
-        /// the last u32 of each is the owner ifindex used for the
-        /// slot-aliasing guard).
+        /// struct default_action_entry in policy_common.h (map values; the
+        /// last u32 of each is the owner ifindex).
         #[test]
         fn per_interface_config_entries_match_bpf_struct_size() {
             assert_eq!(std::mem::size_of::<FibConfig>(), 4 * 4);
             assert_eq!(std::mem::size_of::<DefaultActionEntry>(), 2 * 4);
+        }
+
+        /// The default_action HASH capacity must match the BPF header.
+        #[test]
+        fn max_default_action_ifaces_matches_bpf_header() {
+            let header = include_str!("bpf/include/policy_common.h");
+            let line = header
+                .lines()
+                .find(|l| l.starts_with("#define MAX_DEFAULT_ACTION_IFACES "))
+                .expect("MAX_DEFAULT_ACTION_IFACES in policy_common.h");
+            let value: u32 = line.split_whitespace().nth(2).unwrap().parse().unwrap();
+            assert_eq!(value, MAX_DEFAULT_ACTION_IFACES);
         }
 
         /// Guards the slot→protocol table against the IP_PROTO_SLOT_* defines

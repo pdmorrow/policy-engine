@@ -50,9 +50,11 @@ fn quic_inspect_constants_match_expected_bpf_values() {
 fn quic_inspect_event_size_matches_bpf_layout() {
     // BPF struct quic_inspect_event is __attribute__((packed)) with:
     //   timestamp_ns(8) + ifindex(4) + version(4) + flow(40) + pkt_len(4)
-    //   + payload_off(2) + payload_len(2) + dcid_len(1) + _pad(7)
-    //   + dcid(20) + payload(1280) = 1372 bytes
-    assert_eq!(std::mem::size_of::<QuicInspectEvent>(), 1372);
+    //   + payload_off(2) + payload_len(2) + dcid_len(1) + cand_count(1)
+    //   + _pad(2) + fallback_action(4) + dcid(20) + payload(1280)
+    //   + fallback_rule_id(8) + cands(8 × 80) + mac_tag(4) = 2024 bytes
+    assert_eq!(std::mem::size_of::<SniPendingEntry>(), 80);
+    assert_eq!(std::mem::size_of::<QuicInspectEvent>(), 2024);
 }
 
 #[test]
@@ -76,11 +78,29 @@ fn quic_inspect_event_decodes_from_raw_bytes() {
     buf[62..64].copy_from_slice(&8u16.to_ne_bytes());
     // dcid_len @ 64
     buf[64] = 8;
-    // _pad @ 65..72 — leave zero
+    // cand_count @ 65
+    buf[65] = 2;
+    // _pad @ 66..68 — leave zero
+    // fallback_action @ 68
+    buf[68..72].copy_from_slice(&(PolicyAction::Drop as u32).to_ne_bytes());
     // dcid @ 72..92
     buf[72..80].copy_from_slice(b"abcdefgh");
     // payload @ 92..1372
     buf[92..100].copy_from_slice(b"PAYLOAD!");
+    // fallback_rule_id @ 1372
+    buf[1372..1380].copy_from_slice(&555u64.to_ne_bytes());
+    // cands @ 1380, 80 bytes each: rule_id(8) num_actions(1) _pad(7)
+    // actions[4] × { action(4) priority(1) _pad1(1) _pad2(2) param(8) }
+    buf[1380..1388].copy_from_slice(&900u64.to_ne_bytes());
+    buf[1388] = 1;
+    buf[1396..1400].copy_from_slice(&(PolicyAction::Pass as u32).to_ne_bytes());
+    buf[1460..1468].copy_from_slice(&100u64.to_ne_bytes());
+    buf[1468] = 2;
+    buf[1476..1480].copy_from_slice(&(PolicyAction::Log as u32).to_ne_bytes());
+    buf[1484..1492].copy_from_slice(&7_000u64.to_ne_bytes());
+    buf[1492..1496].copy_from_slice(&(PolicyAction::Drop as u32).to_ne_bytes());
+    // mac_tag @ 2020
+    buf[2020..2024].copy_from_slice(&0xfeed_f00du32.to_ne_bytes());
 
     let ev: QuicInspectEvent = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const _) };
 
@@ -102,6 +122,28 @@ fn quic_inspect_event_decodes_from_raw_bytes() {
     assert_eq!(dcid_len, 8);
     assert_eq!(&ev.dcid[..8], b"abcdefgh");
     assert_eq!(&ev.payload[..8], b"PAYLOAD!");
+
+    let cand_count = ev.cand_count;
+    let fallback_action = ev.fallback_action;
+    let fallback_rule_id = ev.fallback_rule_id;
+    assert_eq!(cand_count, 2);
+    assert_eq!(fallback_action, PolicyAction::Drop as u32);
+    assert_eq!(fallback_rule_id, 555);
+    let (c0, c1) = (ev.cands[0], ev.cands[1]);
+    let (id0, n0, a00) = (c0.rule_id, c0.num_actions, c0.actions[0].action);
+    let (id1, n1) = (c1.rule_id, c1.num_actions);
+    let (a10, p10, a11) = (
+        c1.actions[0].action,
+        c1.actions[0].param,
+        c1.actions[1].action,
+    );
+    assert_eq!((id0, n0, a00), (900, 1, PolicyAction::Pass as u32));
+    assert_eq!((id1, n1), (100, 2));
+    assert_eq!(a10, PolicyAction::Log as u32);
+    assert_eq!(p10, 7_000);
+    assert_eq!(a11, PolicyAction::Drop as u32);
+    let mac_tag = ev.mac_tag;
+    assert_eq!(mac_tag, 0xfeed_f00d);
 }
 
 #[test]
@@ -136,7 +178,7 @@ fn verdict_seed_path_reaches_bpf_adaptor() {
 
     let verdict = FlowVerdict {
         action: PolicyAction::Pass as u32,
-        _pad: 0,
+        mac_tag: 0,
         timestamp_ns: 100,
         expires_ns: 100 + 600_000_000_000, // 10 min — matches QUIC_VERDICT_TTL_NS
         packets: 0,
@@ -149,53 +191,42 @@ fn verdict_seed_path_reaches_bpf_adaptor() {
         .unwrap();
 }
 
-/// `match_sni_rules` should walk the userspace mirror of the rule tables, look
-/// up each rule's SNI pattern, and return the first match's action.
+fn sni_candidate(rule_id: u64, actions: &[PolicyAction]) -> SniPendingEntry {
+    let mut c = SniPendingEntry {
+        rule_id,
+        num_actions: actions.len() as u8,
+        ..Default::default()
+    };
+    for (i, a) in actions.iter().enumerate() {
+        c.actions[i].action = *a as u32;
+    }
+    c
+}
+
+fn exact_sni_entry(pattern: &str) -> SniRuleEntry {
+    let mut e = SniRuleEntry {
+        sni_match_type: SNI_MATCH_EXACT,
+        sni_len: pattern.len() as u8,
+        ..Default::default()
+    };
+    e.sni_pattern[..pattern.len()].copy_from_slice(pattern.as_bytes());
+    e
+}
+
+/// `match_sni_rules` looks up each candidate's SNI pattern and returns the
+/// first match's actions — taken from the candidate (what the data plane
+/// queued), never from a rule-table scan.  The mock has no
+/// `list_policy_rules_*` expectations, so any such scan would panic.
 #[test]
 fn match_sni_rules_finds_drop_action_via_mock_bpf() {
     let mut mock = MockBpfOperations::new();
-
-    // Build one UDP rule with SNI matching.  The pattern is "blocked.example"
-    // (exact); action is DROP.
-    let mut rule = L4Rule {
-        rule_id: 42,
-        protocol: libc::IPPROTO_UDP as u8,
-        sni_match_type: SNI_MATCH_EXACT,
-        num_actions: 1,
-        ..Default::default()
-    };
-    rule.actions[0].action = PolicyAction::Drop as u32;
-
-    mock.expect_list_policy_rules_v4()
-        .withf(|d| *d == Direction::Ingress)
-        .returning(move |_| {
-            Ok(vec![(
-                SrcLpmKeyV4 {
-                    prefixlen: 0,
-                    ifindex: 0,
-                    addr: [0u8; 4],
-                },
-                LpmKeyV4 {
-                    prefixlen: 0,
-                    addr: [0u8; 4],
-                },
-                rule,
-            )])
-        });
-    mock.expect_list_policy_rules_v6().returning(|_| Ok(vec![]));
-
     mock.expect_lookup_sni_rule()
         .withf(|id, dir| *id == 42 && *dir == Direction::Ingress)
-        .returning(|_, _| {
-            let mut e = SniRuleEntry::default();
-            let pat = b"blocked.example";
-            e.sni_match_type = SNI_MATCH_EXACT;
-            e.sni_len = pat.len() as u8;
-            e.sni_pattern[..pat.len()].copy_from_slice(pat);
-            Ok(Some(e))
-        });
+        .returning(|_, _| Ok(Some(exact_sni_entry("blocked.example"))));
 
-    let got = quic_initial::match_sni_rules("blocked.example", Direction::Ingress, &mock).unwrap();
+    let cands = [sni_candidate(42, &[PolicyAction::Drop])];
+    let got = quic_initial::match_sni_rules("blocked.example", &cands, Direction::Ingress, &mock)
+        .unwrap();
     let m = got.expect("expected a match");
     assert_eq!(m.rule_id, 42);
     assert_eq!(m.actions.len(), 1);
@@ -210,43 +241,11 @@ fn match_sni_rules_finds_drop_action_via_mock_bpf() {
 #[test]
 fn match_sni_rules_returns_full_action_list_log_then_drop() {
     let mut mock = MockBpfOperations::new();
+    mock.expect_lookup_sni_rule()
+        .returning(|_, _| Ok(Some(exact_sni_entry("blocked.example"))));
 
-    let mut rule = L4Rule {
-        rule_id: 99,
-        protocol: libc::IPPROTO_UDP as u8,
-        sni_match_type: SNI_MATCH_EXACT,
-        num_actions: 2,
-        ..Default::default()
-    };
-    rule.actions[0].action = PolicyAction::Log as u32;
-    rule.actions[0].param = 0; // no rate-limit
-    rule.actions[1].action = PolicyAction::Drop as u32;
-
-    mock.expect_list_policy_rules_v4().returning(move |_| {
-        Ok(vec![(
-            SrcLpmKeyV4 {
-                prefixlen: 0,
-                ifindex: 0,
-                addr: [0u8; 4],
-            },
-            LpmKeyV4 {
-                prefixlen: 0,
-                addr: [0u8; 4],
-            },
-            rule,
-        )])
-    });
-    mock.expect_list_policy_rules_v6().returning(|_| Ok(vec![]));
-    mock.expect_lookup_sni_rule().returning(|_, _| {
-        let mut e = SniRuleEntry::default();
-        let pat = b"blocked.example";
-        e.sni_match_type = SNI_MATCH_EXACT;
-        e.sni_len = pat.len() as u8;
-        e.sni_pattern[..pat.len()].copy_from_slice(pat);
-        Ok(Some(e))
-    });
-
-    let m = quic_initial::match_sni_rules("blocked.example", Direction::Ingress, &mock)
+    let cands = [sni_candidate(99, &[PolicyAction::Log, PolicyAction::Drop])];
+    let m = quic_initial::match_sni_rules("blocked.example", &cands, Direction::Ingress, &mock)
         .unwrap()
         .expect("expected a match");
     assert_eq!(m.rule_id, 99);
@@ -257,86 +256,69 @@ fn match_sni_rules_returns_full_action_list_log_then_drop() {
     assert_eq!(a1, PolicyAction::Drop as u32);
 }
 
-/// A hostname that doesn't match any installed SNI rule returns `None` —
-/// callers then write a PASS verdict.
+/// A hostname that matches none of the candidates returns `None` — callers
+/// then apply the event's fallback verdict.
 #[test]
 fn match_sni_rules_returns_none_on_miss() {
     let mut mock = MockBpfOperations::new();
+    mock.expect_lookup_sni_rule()
+        .returning(|_, _| Ok(Some(exact_sni_entry("blocked.example"))));
 
-    let mut rule = L4Rule {
-        rule_id: 7,
-        protocol: libc::IPPROTO_UDP as u8,
-        sni_match_type: SNI_MATCH_EXACT,
-        num_actions: 1,
-        ..Default::default()
-    };
-    rule.actions[0].action = PolicyAction::Drop as u32;
-
-    mock.expect_list_policy_rules_v4().returning(move |_| {
-        Ok(vec![(
-            SrcLpmKeyV4 {
-                prefixlen: 0,
-                ifindex: 0,
-                addr: [0u8; 4],
-            },
-            LpmKeyV4 {
-                prefixlen: 0,
-                addr: [0u8; 4],
-            },
-            rule,
-        )])
-    });
-    mock.expect_list_policy_rules_v6().returning(|_| Ok(vec![]));
-    mock.expect_lookup_sni_rule().returning(|_, _| {
-        let mut e = SniRuleEntry::default();
-        let pat = b"blocked.example";
-        e.sni_match_type = SNI_MATCH_EXACT;
-        e.sni_len = pat.len() as u8;
-        e.sni_pattern[..pat.len()].copy_from_slice(pat);
-        Ok(Some(e))
-    });
-
-    let got = quic_initial::match_sni_rules("allowed.example", Direction::Ingress, &mock).unwrap();
+    let cands = [sni_candidate(7, &[PolicyAction::Drop])];
+    let got = quic_initial::match_sni_rules("allowed.example", &cands, Direction::Ingress, &mock)
+        .unwrap();
     assert!(got.is_none());
 }
 
-/// TCP-protocol SNI rules must be ignored when matching against a QUIC
-/// (UDP) flow — the BPF tail call only fires for UDP, but the userspace
-/// mirror still walks the full rule list, so this is the safety net.
+/// Candidates are tried in the order given (the dst entry's priority
+/// order), not by rule id: the first matching one wins.
 #[test]
-fn match_sni_rules_ignores_non_udp_rules() {
+fn match_sni_rules_first_matching_candidate_wins() {
     let mut mock = MockBpfOperations::new();
+    mock.expect_lookup_sni_rule()
+        .withf(|id, _| *id == 900)
+        .times(1)
+        .returning(|_, _| Ok(Some(exact_sni_entry("both.example"))));
 
-    let mut tcp_rule = L4Rule {
-        rule_id: 5,
-        protocol: libc::IPPROTO_TCP as u8,
-        sni_match_type: SNI_MATCH_EXACT,
-        num_actions: 1,
-        ..Default::default()
-    };
-    tcp_rule.actions[0].action = PolicyAction::Drop as u32;
+    let cands = [
+        sni_candidate(900, &[PolicyAction::Pass]),
+        sni_candidate(100, &[PolicyAction::Drop]),
+    ];
+    let m = quic_initial::match_sni_rules("both.example", &cands, Direction::Ingress, &mock)
+        .unwrap()
+        .expect("expected a match");
+    assert_eq!(m.rule_id, 900);
+}
 
-    mock.expect_list_policy_rules_v4().returning(move |_| {
-        Ok(vec![(
-            SrcLpmKeyV4 {
-                prefixlen: 0,
-                ifindex: 0,
-                addr: [0u8; 4],
-            },
-            LpmKeyV4 {
-                prefixlen: 0,
-                addr: [0u8; 4],
-            },
-            tcp_rule,
-        )])
-    });
-    mock.expect_list_policy_rules_v6().returning(|_| Ok(vec![]));
-    // lookup_sni_rule must never be called — the TCP rule is filtered out
-    // before we hit the lookup path.
+/// No candidates (nothing queued) means nothing to look up and no match.
+#[test]
+fn match_sni_rules_no_candidates_is_a_miss() {
+    let mut mock = MockBpfOperations::new();
     mock.expect_lookup_sni_rule().times(0);
-
-    let got = quic_initial::match_sni_rules("blocked.example", Direction::Ingress, &mock).unwrap();
+    let got = quic_initial::match_sni_rules("any.example", &[], Direction::Ingress, &mock).unwrap();
     assert!(got.is_none());
+}
+
+/// A candidate whose SNI entry is gone (rule deleted after the packet was
+/// queued) is skipped, and matching continues with the next one.
+#[test]
+fn match_sni_rules_skips_deleted_candidate() {
+    let mut mock = MockBpfOperations::new();
+    mock.expect_lookup_sni_rule().returning(|id, _| {
+        Ok(if id == 2 {
+            Some(exact_sni_entry("x.example"))
+        } else {
+            None
+        })
+    });
+    let cands = [
+        sni_candidate(1, &[PolicyAction::Drop]),
+        sni_candidate(2, &[PolicyAction::Pass]),
+    ];
+    let m = quic_initial::match_sni_rules("x.example", &cands, Direction::Ingress, &mock)
+        .unwrap()
+        .expect("expected a match");
+    assert_eq!(m.rule_id, 2);
 }
 
 // ── Cross-packet CRYPTO reassembly tests ──────────────────────────────────

@@ -186,6 +186,9 @@ impl EnrollmentRpc for TonicEnrollmentRpc {
 struct SubmitOutcome {
     enrollment_id: String,
     ca_cert_pem: String,
+    /// Private key of the submitted CSR. The controller signs that CSR, so
+    /// this is the mTLS client key once approved. Never sent anywhere.
+    csr_key: KeyPair,
     /// `Some` when the controller auto-approved via a bootstrap token.
     auto_approved: Option<EnrolledCredentials>,
 }
@@ -195,9 +198,10 @@ struct SubmitOutcome {
 /// Credentials returned after successful enrollment.
 #[derive(Debug, Clone)]
 pub struct EnrolledCredentials {
-    /// PEM-encoded mTLS client private key (controller-generated).
+    /// PEM-encoded mTLS client private key (agent-generated; the key of the
+    /// enrollment CSR — it never leaves the node).
     pub key_pem: String,
-    /// PEM-encoded mTLS client certificate (controller-issued).
+    /// PEM-encoded mTLS client certificate (controller-signed from the CSR).
     pub cert_pem: String,
     /// PEM-encoded controller CA certificate.
     pub ca_cert_pem: String,
@@ -280,24 +284,53 @@ impl EnrolledEndpoints {
     }
 }
 
-/// Split a combined key+cert PEM blob (as returned by the controller) into
-/// separate key and cert PEM strings.
-pub fn split_key_cert(combined: &str) -> Result<(String, String)> {
-    // The controller stores "key_pem + cert_pem" concatenated.
-    // Key PEM ends with "-----END PRIVATE KEY-----\n",
-    // cert starts with "-----BEGIN CERTIFICATE-----".
-    const CERT_MARKER: &str = "-----BEGIN CERTIFICATE-----";
-    match combined.find(CERT_MARKER) {
-        Some(pos) => {
-            let key_pem = combined[..pos].to_string();
-            let cert_pem = combined[pos..].to_string();
-            if key_pem.is_empty() {
-                bail!("Key PEM is empty in combined credential blob");
-            }
-            Ok((key_pem, cert_pem))
-        }
-        None => bail!("No certificate marker found in combined credential blob"),
+/// Build the enrolled credentials from the certificate the controller issued
+/// for our enrollment CSR.
+///
+/// The controller signs the CSR the agent submitted, so the mTLS private key
+/// is `csr_key` and the response carries only the certificate. The cert must
+/// certify `csr_key`'s public key: anything else (e.g. a controller that
+/// predates CSR-based issuance and still sends a controller-generated
+/// key+cert blob) is rejected rather than silently trusted.
+fn credentials_from_issued_cert(
+    issued: &[u8],
+    csr_key: &KeyPair,
+    ca_cert_pem: &str,
+) -> Result<EnrolledCredentials> {
+    use x509_parser::prelude::FromDer;
+
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+
+    let issued = std::str::from_utf8(issued).context("Issued certificate is not valid UTF-8")?;
+    let start = issued
+        .find(BEGIN)
+        .context("Controller response contains no certificate")?;
+    let end = issued[start..]
+        .find(END)
+        .map(|i| start + i + END.len())
+        .context("Controller response contains a truncated certificate")?;
+    let cert_pem = format!("{}\n", &issued[start..end]);
+
+    let mut reader = cert_pem.as_bytes();
+    let der = rustls_pemfile::certs(&mut reader)
+        .next()
+        .context("Controller response contains no certificate")?
+        .context("Failed to decode issued certificate PEM")?;
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(&der)
+        .map_err(|e| anyhow::anyhow!("Failed to parse issued certificate: {e}"))?;
+    if cert.public_key().subject_public_key.data.as_ref() != csr_key.public_key_raw() {
+        bail!(
+            "Controller issued a certificate for a key this agent does not hold — \
+             the controller predates CSR-based enrollment and must be upgraded"
+        );
     }
+
+    Ok(EnrolledCredentials {
+        key_pem: csr_key.serialize_pem(),
+        cert_pem,
+        ca_cert_pem: ca_cert_pem.to_string(),
+    })
 }
 
 // ── Enrollment manager ────────────────────────────────────────────────────────
@@ -316,7 +349,8 @@ const FAST_POLL_ATTEMPTS: u32 = 30;
 /// 1. Build a CSR + proof-of-possession signature using the node identity.
 /// 2. Call `RequestEnrollment` and receive an `enrollment_id`.
 /// 3. Poll `CheckEnrollmentStatus` until approved (or rejected).
-/// 4. Split the combined key+cert blob into separate [`EnrolledCredentials`].
+/// 4. Pair the issued certificate with the CSR's private key, which never
+///    leaves the node, into [`EnrolledCredentials`].
 ///
 /// When a [`BootstrapBundle`] is supplied, the manager includes the bundle's
 /// token in the request. A valid token causes the controller to auto-approve
@@ -372,6 +406,7 @@ impl EnrollmentManager {
         let SubmitOutcome {
             enrollment_id,
             ca_cert_pem,
+            csr_key,
             auto_approved,
         } = self.submit().await?;
         if let Some(creds) = auto_approved {
@@ -382,7 +417,8 @@ impl EnrollmentManager {
             "Enrollment submitted (enrollment_id={}), waiting for operator approval…",
             enrollment_id
         );
-        self.poll_approval(&enrollment_id, &ca_cert_pem).await
+        self.poll_approval(&enrollment_id, &ca_cert_pem, &csr_key)
+            .await
     }
 
     /// Submit the enrollment request.
@@ -390,10 +426,8 @@ impl EnrollmentManager {
         let public_key_der = self.identity.public_key_der();
         let dmi_uuid = self.identity.dmi_uuid().unwrap_or_default();
 
-        // Build a CSR using a fresh ephemeral key.
-        // The controller currently generates its own key+cert (Phase 2), so
-        // the CSR key is not used for issuance, but including a valid CSR
-        // ensures the protocol is ready for Phase 3 CSR-based issuance.
+        // Build a CSR for a fresh mTLS key. The controller signs this CSR on
+        // approval, so `csr_key` becomes the client key; it stays on the node.
         let csr_key =
             KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).context("Failed to generate CSR key")?;
         let mut params = CertificateParams::default();
@@ -442,15 +476,10 @@ impl EnrollmentManager {
         let auto_approved = if resp.status == EnrollmentStatus::Approved as i32
             && !resp.client_cert_pem.is_empty()
         {
-            let combined = String::from_utf8(resp.client_cert_pem)
-                .context("Auto-approve credential blob is not valid UTF-8")?;
-            let (key_pem, cert_pem) =
-                split_key_cert(&combined).context("Failed to parse auto-approve credentials")?;
-            Some(EnrolledCredentials {
-                key_pem,
-                cert_pem,
-                ca_cert_pem: ca_cert_pem.clone(),
-            })
+            Some(
+                credentials_from_issued_cert(&resp.client_cert_pem, &csr_key, &ca_cert_pem)
+                    .context("Failed to parse auto-approve credentials")?,
+            )
         } else {
             None
         };
@@ -458,6 +487,7 @@ impl EnrollmentManager {
         Ok(SubmitOutcome {
             enrollment_id: resp.enrollment_id,
             ca_cert_pem,
+            csr_key,
             auto_approved,
         })
     }
@@ -467,6 +497,7 @@ impl EnrollmentManager {
         &self,
         enrollment_id: &str,
         ca_cert_pem: &str,
+        csr_key: &KeyPair,
     ) -> Result<EnrolledCredentials> {
         let node_id = self.identity.node_id();
 
@@ -502,15 +533,12 @@ impl EnrollmentManager {
             match status {
                 EnrollmentStatus::Approved => {
                     log::info!("Enrollment approved");
-                    let combined = String::from_utf8(resp.client_cert_pem)
-                        .context("Credential blob is not valid UTF-8")?;
-                    let (key_pem, cert_pem) =
-                        split_key_cert(&combined).context("Failed to parse credentials")?;
-                    return Ok(EnrolledCredentials {
-                        key_pem,
-                        cert_pem,
-                        ca_cert_pem: ca_cert_pem.to_string(),
-                    });
+                    return credentials_from_issued_cert(
+                        &resp.client_cert_pem,
+                        csr_key,
+                        ca_cert_pem,
+                    )
+                    .context("Failed to parse credentials");
                 }
                 EnrollmentStatus::Rejected => {
                     let reason = if resp.reject_reason.is_empty() {
@@ -595,14 +623,47 @@ mod tests {
         (Arc::new(mock), signing_key)
     }
 
-    // Mock RPC that immediately approves.
+    /// Sign an enrollment CSR the way the controller does: a fresh cert for
+    /// the CSR's public key, issued by a throwaway CA.
+    fn sign_csr_like_controller(csr_pem: &[u8]) -> String {
+        let csr =
+            rcgen::CertificateSigningRequestParams::from_pem(std::str::from_utf8(csr_pem).unwrap())
+                .unwrap();
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, "node");
+        rcgen::CertificateSigningRequestParams {
+            params,
+            public_key: csr.public_key,
+        }
+        .signed_by(&ca_cert, &ca_key)
+        .unwrap()
+        .pem()
+    }
+
+    /// Mock RPC that approves on the first poll, issuing a cert for the CSR
+    /// the agent submitted.
     struct MockApproveRpc {
         ca_pem: String,
+        submitted_csr: std::sync::Mutex<Option<Vec<u8>>>,
+    }
+
+    impl MockApproveRpc {
+        fn new(ca_pem: &str) -> Self {
+            Self {
+                ca_pem: ca_pem.to_string(),
+                submitted_csr: std::sync::Mutex::new(None),
+            }
+        }
     }
 
     #[async_trait]
     impl EnrollmentRpc for MockApproveRpc {
-        async fn request_enrollment(&self, _req: EnrollmentRequest) -> Result<EnrollmentResponse> {
+        async fn request_enrollment(&self, req: EnrollmentRequest) -> Result<EnrollmentResponse> {
+            *self.submitted_csr.lock().unwrap() = Some(req.csr_pem);
             Ok(EnrollmentResponse {
                 enrollment_id: "test-enroll-id".to_string(),
                 status: EnrollmentStatus::Pending as i32,
@@ -615,12 +676,40 @@ mod tests {
             &self,
             _req: EnrollmentStatusRequest,
         ) -> Result<EnrollmentStatusResponse> {
-            // Return combined key+cert PEM
-            let combined = "-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n\
-                            -----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n";
+            let csr = self.submitted_csr.lock().unwrap().clone().unwrap();
             Ok(EnrollmentStatusResponse {
                 status: EnrollmentStatus::Approved as i32,
-                client_cert_pem: combined.as_bytes().to_vec(),
+                client_cert_pem: sign_csr_like_controller(&csr).into_bytes(),
+                reject_reason: String::new(),
+            })
+        }
+    }
+
+    /// Mock RPC behaving like a controller that predates CSR issuance: it
+    /// returns a controller-generated key + a cert for that key.
+    struct MockLegacyBlobRpc;
+
+    #[async_trait]
+    impl EnrollmentRpc for MockLegacyBlobRpc {
+        async fn request_enrollment(&self, _req: EnrollmentRequest) -> Result<EnrollmentResponse> {
+            Ok(EnrollmentResponse {
+                enrollment_id: "legacy-id".to_string(),
+                status: EnrollmentStatus::Pending as i32,
+                ca_cert_pem: b"CA".to_vec(),
+                client_cert_pem: vec![],
+            })
+        }
+
+        async fn check_status(
+            &self,
+            _req: EnrollmentStatusRequest,
+        ) -> Result<EnrollmentStatusResponse> {
+            let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+            let cert = CertificateParams::default().self_signed(&key).unwrap();
+            let blob = format!("{}{}", key.serialize_pem(), cert.pem());
+            Ok(EnrollmentStatusResponse {
+                status: EnrollmentStatus::Approved as i32,
+                client_cert_pem: blob.into_bytes(),
                 reject_reason: String::new(),
             })
         }
@@ -655,15 +744,29 @@ mod tests {
     #[tokio::test]
     async fn test_enrollment_happy_path() {
         let (identity, _) = real_identity();
-        let rpc = Arc::new(MockApproveRpc {
-            ca_pem: "CA-CERT-PEM".to_string(),
-        });
+        let rpc = Arc::new(MockApproveRpc::new("CA-CERT-PEM"));
         let manager = EnrollmentManager::new(rpc, identity, "0.1.0");
         let creds = manager.enroll().await.unwrap();
 
-        assert!(creds.key_pem.contains("BEGIN PRIVATE KEY"));
-        assert!(creds.cert_pem.contains("BEGIN CERTIFICATE"));
+        // The key is the agent's own CSR key, and the cert certifies it.
+        let key = KeyPair::from_pem(&creds.key_pem).unwrap();
+        assert!(creds.cert_pem.starts_with("-----BEGIN CERTIFICATE-----"));
+        assert!(!creds.cert_pem.contains("PRIVATE KEY"));
+        assert!(credentials_from_issued_cert(creds.cert_pem.as_bytes(), &key, "CA").is_ok());
         assert_eq!(creds.ca_cert_pem, "CA-CERT-PEM");
+    }
+
+    /// A controller that still ships its own generated key + cert is refused:
+    /// the cert doesn't certify the agent's CSR key.
+    #[tokio::test]
+    async fn test_enrollment_rejects_cert_for_foreign_key() {
+        let (identity, _) = real_identity();
+        let manager = EnrollmentManager::new(Arc::new(MockLegacyBlobRpc), identity, "0.1.0");
+        let err = manager.enroll().await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("must be upgraded"),
+            "unexpected error: {err:#}"
+        );
     }
 
     /// Mock RPC that auto-approves and returns creds in the same response.
@@ -674,13 +777,11 @@ mod tests {
         async fn request_enrollment(&self, req: EnrollmentRequest) -> Result<EnrollmentResponse> {
             // The fixture below assumes the agent sent the token.
             assert!(req.bootstrap_token.is_some(), "Agent must include token");
-            let combined = "-----BEGIN PRIVATE KEY-----\nK\n-----END PRIVATE KEY-----\n\
-                            -----BEGIN CERTIFICATE-----\nC\n-----END CERTIFICATE-----\n";
             Ok(EnrollmentResponse {
                 enrollment_id: "auto-id".to_string(),
                 status: EnrollmentStatus::Approved as i32,
                 ca_cert_pem: b"CA-PEM".to_vec(),
-                client_cert_pem: combined.as_bytes().to_vec(),
+                client_cert_pem: sign_csr_like_controller(&req.csr_pem).into_bytes(),
             })
         }
 
@@ -720,6 +821,7 @@ mod tests {
         let creds = manager.enroll().await.unwrap();
         assert!(creds.key_pem.contains("PRIVATE KEY"));
         assert!(creds.cert_pem.contains("CERTIFICATE"));
+        assert!(!creds.cert_pem.contains("PRIVATE KEY"));
         assert_eq!(creds.ca_cert_pem, "CA-PEM");
     }
 
@@ -737,21 +839,10 @@ mod tests {
     }
 
     #[test]
-    fn test_split_key_cert_valid() {
-        let combined = "-----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----\n\
-                        -----BEGIN CERTIFICATE-----\nDEF\n-----END CERTIFICATE-----\n";
-        let (key, cert) = split_key_cert(combined).unwrap();
-        assert!(key.contains("PRIVATE KEY"));
-        assert!(cert.contains("CERTIFICATE"));
-        assert!(!key.contains("CERTIFICATE"));
-        assert!(!cert.contains("PRIVATE KEY"));
-    }
-
-    #[test]
-    fn test_split_key_cert_missing_cert_marker() {
-        let result =
-            split_key_cert("-----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----\n");
-        assert!(result.is_err());
+    fn test_credentials_from_issued_cert_rejects_missing_cert() {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        assert!(credentials_from_issued_cert(b"", &key, "CA").is_err());
+        assert!(credentials_from_issued_cert(key.serialize_pem().as_bytes(), &key, "CA").is_err());
     }
 
     #[test]
