@@ -77,14 +77,44 @@ the playground in a browser and add the header in the **HTTP HEADERS** panel:
 }
 ```
 
+## Web UI
+
+The web UI's static files (`/`, `/index.html`, `/assets/*`, and any SPA route)
+are always served without a token — the browser has to load the UI before it
+can ask you for one. They hold no data. When the engine answers a GraphQL
+request with 401, the UI shows a token prompt. It checks the token you enter,
+keeps it in the browser's `localStorage`, and sends it as
+`Authorization: Bearer` on GraphQL requests and as `?token=` on WebSocket URLs.
+
+## WebSockets
+
+Browsers cannot set headers on a WebSocket upgrade, so `/ws/*` endpoints also
+accept the token as a query parameter:
+
+```
+ws://localhost:8080/ws/events?token=<token>
+```
+
+An `Authorization: Bearer` header works too. The query form is accepted on
+`/ws/*` only. Query strings are more likely to be logged than headers (proxy
+access logs, for example), so check your proxy's logging before relying on it.
+
+## CORS
+
+CORS runs before authentication. Preflight (`OPTIONS`) requests are answered
+without a token, and 401 responses carry CORS headers, so a browser on another
+origin sees the 401 rather than an opaque CORS failure.
+
 ## Public endpoints
 
 The `/health` endpoint is always accessible without a token, regardless of
 configuration.  This allows load-balancer health checks to work without
-embedding a secret.
+embedding a secret. The web UI's static files are public too (see above).
 
-All other endpoints (`/graphql`, `/metrics`, `/schema.graphql`, `/ws/events`,
-`/playground`) require a valid token when auth is configured.
+Every API route requires a valid token when auth is configured: `/graphql`,
+`/playground`, `/schema.graphql`, `/metrics`, and `/ws/*`. A request needs a
+token if its path matches a registered route, so any route added later is
+protected by default.
 
 ## Token management
 
@@ -115,9 +145,14 @@ chown root:root /run/secrets/policy-engine
 
 ## Security notes
 
-- Token comparison is done with a simple string equality check — there is no
-  timing-safe comparison.  Tokens should be long (≥ 32 random bytes / 64 hex
-  characters) so that brute-force is infeasible regardless.
+- Token comparison is constant-time: the presented and configured tokens are
+  both hashed with SHA-256 and the digests compared with a timing-safe
+  equality, so neither the token's contents nor its length leak through
+  response timing. Tokens should still be long (≥ 32 random bytes / 64 hex
+  characters).
+- If `POLICY_ENGINE_API_TOKEN` is set but empty, the daemon fails closed: it
+  logs a warning and rejects every authenticated request (an empty
+  `Authorization: Bearer ` header does not match).
 - The daemon does not support multiple tokens, roles, or per-client
   authorisation.  All authenticated clients have full read/write access.
 - The daemon supports native TLS — see [tls.md](tls.md).  A reverse proxy

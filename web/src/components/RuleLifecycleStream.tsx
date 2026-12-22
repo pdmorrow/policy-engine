@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Peter Morrow <pdmorrow@gmail.com>
 
 import { useState, useEffect, useRef, useCallback } from 'react'
+import { wsUrl } from '../lib/auth'
 
 interface RuleLifecycleEvent {
   event_type: string   // "added" | "deleted" | "activated" | "deactivated" | "expired"
@@ -50,11 +51,10 @@ export function RuleLifecycleStream() {
       return
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const wsUrl = `${protocol}//${window.location.host}/ws/rule-events`
+    const url = wsUrl('/ws/rule-events')
 
     setConnecting(true)
-    const ws = new WebSocket(wsUrl)
+    const ws = new WebSocket(url)
 
     ws.onopen = () => {
       setConnected(true)

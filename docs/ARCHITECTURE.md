@@ -508,7 +508,7 @@ actix_workers   = 2          # HTTP worker threads
 ```
 
 Environment variables:
-- `POLICY_ENGINE_API_TOKEN` — Bearer token (all endpoints require this if set)
+- `POLICY_ENGINE_API_TOKEN` — Bearer token (every API route requires it if set; `/health` and the web UI static files stay public — see docs/authentication.md)
 - `RUST_LOG` — Log filter (default: `policy_engine=info`)
 
 ### policy-controller: `/etc/policy-controller/config.toml`

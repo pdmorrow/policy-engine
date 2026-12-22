@@ -6,6 +6,7 @@ import { gql, useQuery } from '@apollo/client'
 import { getPortName } from './portMappings'
 import { isMulticast } from './netUtils'
 import { getIcmpTypeName, getIcmpCodeName } from './icmpMappings'
+import { wsUrl } from '../lib/auth'
 
 const GET_INTERFACE_NAMES = gql`
   query GetInterfaceNames {
@@ -84,11 +85,10 @@ export function EventStream() {
       return
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const wsUrl = `${protocol}//${window.location.host}/ws/events`
+    const url = wsUrl('/ws/events')
 
     setConnecting(true)
-    const ws = new WebSocket(wsUrl)
+    const ws = new WebSocket(url)
 
     ws.onopen = () => {
       setConnected(true)
