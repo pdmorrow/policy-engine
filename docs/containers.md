@@ -95,7 +95,19 @@ docker build \
   --build-arg DEB=policy-engine-ipfix_0.1.0_amd64.deb \
   -f docker/policy-engine/Dockerfile \
   -t policy-engine:0.1.0-ipfix ..
+
+# Suricata + IPFIX variant
+docker build \
+  --build-arg DEB=policy-engine-ips-ipfix_0.1.0_amd64.deb \
+  -f docker/policy-engine/Dockerfile \
+  -t policy-engine:0.1.0-ips-ipfix ..
 ```
+
+> **Suricata inspection does not work in a container.** The engine starts and
+> stops Suricata through `systemctl`, and there is no systemd in the container,
+> so IPS/IDS cannot be enabled. Everything else in the `-ips` images works as in
+> the base image. Install the `policy-engine-ips` package on the host if you need
+> inspection.
 
 ### policy-node-agent
 
@@ -108,9 +120,12 @@ docker build \
 
 ### policy-controller
 
+The image includes the web UI, so it needs two packages.
+
 ```bash
 docker build \
   --build-arg DEB=policy-controller_0.1.0_amd64.deb \
+  --build-arg WEB_DEB=policy-controller-web_0.1.0_all.deb \
   -f docker/policy-controller/Dockerfile \
   -t policy-controller:0.1.0 ..
 ```
@@ -130,21 +145,41 @@ host = "0.0.0.0"
 port = 8080
 ```
 
-See the main README and `docs/tls.md` for TLS and auth options. The API token can also
-be injected via the `POLICY_ENGINE_API_TOKEN` environment variable instead of the config
-file, which is preferable in container deployments.
+The compose file passes `--host` and `--port`, which override these two settings. With
+plain `docker run`, the engine listens on `127.0.0.1:8080` unless this file or the flags
+say otherwise.
+
+See the main README and `docs/tls.md` for TLS options. To require an API token, set the
+`POLICY_ENGINE_API_TOKEN` environment variable. **`policy-node-agent` cannot send a
+token**, so setting one stops the agent from managing the engine. Without a token, anyone
+who can reach the port can change the rules: on nodes that run the agent, listen on
+`127.0.0.1` or firewall the port.
 
 ### policy-node-agent — `/etc/policy-node-agent/config.toml`
 
 ```toml
-engine_url       = "http://127.0.0.1:8080/graphql"
+local_server_url = "http://127.0.0.1:8080/graphql"
 enrollment_url   = "https://controller.example.com:7776"
 controller_url   = "https://controller.example.com:7777"
 ```
 
-The identity key and mTLS certificates are generated automatically on first enrollment
-and written back to `/etc/policy-node-agent/`. Mount this directory read-write during
-initial enrollment, then switch to read-only once certificates are issued.
+To enrol, the agent needs a bootstrap bundle. Create one on the controller and save it on
+the node as `/etc/policy-node-agent/bootstrap.bundle` before starting the container:
+
+```bash
+policy-controller-client enroll-token create \
+  --controller-url https://controller.example.com:7777 \
+  --bundle-only > bootstrap.bundle
+install -m 0600 bootstrap.bundle /etc/policy-node-agent/bootstrap.bundle
+```
+
+The agent deletes the bundle once it has enrolled, so mount `/etc/policy-node-agent`
+read-write. Without a bundle, a node that isn't enrolled yet exits with
+`No bootstrap bundle on disk`.
+
+The identity key and mTLS certificates are written to `/var/lib/policy-node-agent/`.
+**Always mount this directory from the host.** If it is lost, the node gets a new
+identity and has to enrol again.
 
 ### policy-controller — `/etc/policy-controller/config.toml`
 
@@ -158,7 +193,9 @@ management_bind = "0.0.0.0:7777"
 ```
 
 The CA key and certificate are generated automatically on first run and written to
-`/etc/policy-controller/`. Mount this directory read-write so the CA files persist.
+`/var/lib/policy-controller/`, next to the database. Mount that directory read-write so
+they persist: if the CA is lost, every node has to enrol again. `/etc/policy-controller`
+can be mounted read-only.
 
 ---
 
@@ -175,10 +212,19 @@ Run on every host that enforces network policy:
 docker compose -f docker/docker-compose.node.yml up -d
 ```
 
-To pass an API token without putting it in a config file:
+The engine listens on `0.0.0.0:8080` by default. Set `POLICY_ENGINE_BIND_ADDR` or
+`POLICY_ENGINE_BIND_PORT` to change that, for example to allow only local access:
 
 ```bash
-POLICY_ENGINE_API_TOKEN=<token> docker compose -f docker/docker-compose.node.yml up -d
+POLICY_ENGINE_BIND_ADDR=127.0.0.1 docker compose -f docker/docker-compose.node.yml up -d
+```
+
+If you change the port, change `local_server_url` in the agent's config to match.
+
+To run the engine on its own with an API token (the agent does not support one):
+
+```bash
+POLICY_ENGINE_API_TOKEN=<token> docker compose -f docker/docker-compose.node.yml up -d policy-engine
 ```
 
 ### Controller
@@ -217,7 +263,8 @@ docker run -d \
 docker run -d \
   --name policy-node-agent \
   --network host \
-  -v /etc/policy-node-agent:/etc/policy-node-agent:ro \
+  -v /etc/policy-node-agent:/etc/policy-node-agent \
+  -v /var/lib/policy-node-agent:/var/lib/policy-node-agent \
   -e RUST_LOG=info \
   --restart unless-stopped \
   policy-node-agent:0.1.0
@@ -231,7 +278,7 @@ docker run -d \
   -p 8443:8443 \
   -p 7776:7776 \
   -p 7777:7777 \
-  -v /etc/policy-controller:/etc/policy-controller \
+  -v /etc/policy-controller:/etc/policy-controller:ro \
   -v /var/lib/policy-controller:/var/lib/policy-controller \
   -e RUST_LOG=info \
   --restart unless-stopped \

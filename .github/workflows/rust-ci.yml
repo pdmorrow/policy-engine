@@ -135,6 +135,12 @@ jobs:
           name: debs-ipfix
           path: dist/
 
+      - name: Download suricata+ipfix packages
+        uses: actions/download-artifact@v4
+        with:
+          name: debs-suricata+ipfix
+          path: dist/
+
       - name: Build policy-engine image
         run: |
           DEB=$(ls dist/policy-engine_*_amd64.deb | xargs basename)
@@ -153,6 +159,12 @@ jobs:
           VERSION=$(echo "$DEB" | cut -d_ -f2)
           docker build --build-arg DEB="$DEB" -f docker/policy-engine/Dockerfile -t "policy-engine:$VERSION-ipfix" dist/
 
+      - name: Build policy-engine suricata+ipfix image
+        run: |
+          DEB=$(ls dist/policy-engine-ips-ipfix_*_amd64.deb | xargs basename)
+          VERSION=$(echo "$DEB" | cut -d_ -f2)
+          docker build --build-arg DEB="$DEB" -f docker/policy-engine/Dockerfile -t "policy-engine:$VERSION-ips-ipfix" dist/
+
       - name: Build policy-node-agent image
         run: |
           DEB=$(ls dist/policy-node-agent_*_amd64.deb | xargs basename)
@@ -162,8 +174,9 @@ jobs:
       - name: Build policy-controller image
         run: |
           DEB=$(ls dist/policy-controller_*_amd64.deb | xargs basename)
+          WEB_DEB=$(ls dist/policy-controller-web_*_all.deb | xargs basename)
           VERSION=$(echo "$DEB" | cut -d_ -f2)
-          docker build --build-arg DEB="$DEB" -f docker/policy-controller/Dockerfile -t "policy-controller:$VERSION" dist/
+          docker build --build-arg DEB="$DEB" --build-arg WEB_DEB="$WEB_DEB" -f docker/policy-controller/Dockerfile -t "policy-controller:$VERSION" dist/
 
   web:
     name: Web UI lint and build

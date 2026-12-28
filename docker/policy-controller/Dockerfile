@@ -5,12 +5,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 ARG DEB=policy-controller_0.1.0_amd64.deb
+ARG WEB_DEB=policy-controller-web_0.1.0_all.deb
 
 COPY ${DEB} /tmp/pkg.deb
+COPY ${WEB_DEB} /tmp/web.deb
 RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d \
     && chmod +x /usr/sbin/policy-rc.d \
-    && dpkg -i /tmp/pkg.deb \
-    && rm /tmp/pkg.deb /usr/sbin/policy-rc.d
+    && dpkg -i /tmp/pkg.deb /tmp/web.deb \
+    && rm /tmp/pkg.deb /tmp/web.deb /usr/sbin/policy-rc.d
 
 # Config and database must be provided via bind mounts at runtime.
 RUN mkdir -p /etc/policy-controller /var/lib/policy-controller
