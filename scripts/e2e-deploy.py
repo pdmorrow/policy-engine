@@ -10,9 +10,13 @@ Does the tedious loop by hand so you don't have to:
 
   Each target node (over ssh):
     stop agent + engine -> remove engine state + BPF pins + agent mTLS creds
-    -> copy the bundle to /etc/policy-node-agent/bootstrap.bundle -> install
-    the engine (feature variant) + client + web + node-agent debs -> the
+    -> install the engine (feature variant) + client + web + node-agent debs
+    -> copy the bundle to /etc/policy-node-agent/bootstrap.bundle -> the
     agent re-enrols against the fresh controller on restart.
+
+  The nodes' rules are read before anything is wiped and recreated through the
+  controller afterwards, because a fresh controller deletes rules it doesn't
+  know. They are gone for a few seconds in between. --wipe-state drops them.
 
 Packages are taken as-is from a directory of prebuilt .deb files (default ../
 relative to the repo). Build them yourself first with `make deb` /
@@ -56,6 +60,7 @@ from pe_deploy import (
     DeployError,
     NodePlan,
     Runner,
+    SavedRules,
     create_bundle,
     deploy_nodes,
     log,
@@ -63,6 +68,8 @@ from pe_deploy import (
     ok,
     resolve_deb,
     resolve_node_debs,
+    restore_rules,
+    save_rules,
     step,
     verify_checkin,
     warn,
@@ -440,7 +447,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--wipe-state",
         action="store_true",
         help="wipe engine state (state.json) + BPF pins on the target nodes. "
-        "Default: preserve them (rules/attachments restore from state.json).",
+        "Default: preserve them (attachments restore from state.json, rules are "
+        "recreated through the controller).",
     )
     p.add_argument(
         "--operator-user",
@@ -466,7 +474,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--verify-timeout",
         type=int,
         default=60,
-        help="seconds to wait for nodes to reach Active (default: %(default)s)",
+        help="seconds to wait for nodes to reach Active, and for each node's rules "
+        "to be restored (default: %(default)s)",
     )
     p.add_argument(
         "--keep-bundle",
@@ -524,6 +533,11 @@ def main(argv: list[str]) -> int:
             f"(on {host.label}; override with --controller-host)"
         )
 
+    # Before the controller is touched, so an unreadable node stops the run while
+    # everything still works.
+    ssh_opts = shlex.split(args.ssh_opts)
+    rules = SavedRules({}) if args.wipe_state else save_rules(r, ssh_opts, args.nodes)
+
     fd, bundle_name = tempfile.mkstemp(prefix="pe-e2e-bundle.", suffix=".b64", dir="/tmp")
     os.close(fd)
     bundle_path = Path(bundle_name)
@@ -549,7 +563,7 @@ def main(argv: list[str]) -> int:
         # so every node needs a fresh identity against the new CA.
         plan = NodePlan(
             debs=node_debs,
-            ssh_opts=shlex.split(args.ssh_opts),
+            ssh_opts=ssh_opts,
             bundle_path=bundle_path,
             wipe_state=args.wipe_state,
             wipe_identity=True,
@@ -565,6 +579,9 @@ def main(argv: list[str]) -> int:
                 host, args.controller_api, token, started,
                 len(args.nodes), args.verify_timeout,
             )
+        unrestored = restore_rules(
+            r, host, args.controller_api, token, ssh_opts, rules, failed, args.verify_timeout
+        )
     finally:
         if args.keep_bundle:
             if bundle_path.exists() and bundle_path.stat().st_size:
@@ -608,6 +625,9 @@ def main(argv: list[str]) -> int:
     print(f"{DIM}  rerun a client command with:\n{hint}{RESET}")
     if failed:
         print(f"{RED}  failed:         {' '.join(failed)}{RESET}")
+    if unrestored:
+        print(f"{RED}  rules missing:  {' '.join(unrestored)} (saved in {rules.path}){RESET}")
+    if failed or unrestored:
         return 1
 
     ok(f"all {len(args.nodes)} node(s) redeployed")

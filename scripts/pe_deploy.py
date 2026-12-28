@@ -11,9 +11,11 @@ Not a CLI itself.
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -106,28 +108,48 @@ else
     echo "  keeping agent identity (no re-enrolment)"
 fi
 
-if [ -f "$STAGE/bootstrap.bundle" ]; then
-    echo "  installing bootstrap bundle"
-    install -d -m 0755 /etc/policy-node-agent
-    install -m 0600 "$STAGE/bootstrap.bundle" /etc/policy-node-agent/bootstrap.bundle
-fi
-
 echo "  installing packages"
-# Any bundle is already in place above, so whatever order apt settles on, the
-# node-agent's postinst restart finds it. --reinstall lets a same-version
-# rebuild actually replace the on-disk binaries; a variant switch
-# (e.g. policy-engine -> policy-engine-ips) is handled via their Conflicts.
+# --reinstall lets a same-version rebuild actually replace the on-disk
+# binaries; a variant switch (e.g. policy-engine -> policy-engine-ips) is
+# handled via their Conflicts.
 apt-get install -y --reinstall "$STAGE"/*.deb
 
 # Restart only units that exist: a node may legitimately have just the agent
 # or just the engine installed. `systemctl cat` fails for an unknown unit,
 # while a genuine restart failure still aborts the script.
-for unit in policy-engine.service policy-node-agent.service; do
-    if systemctl cat "$unit" >/dev/null 2>&1; then
-        echo "  restarting $unit"
-        systemctl restart "$unit"
+restart_if_present() {
+    if systemctl cat "$1" >/dev/null 2>&1; then
+        echo "  restarting $1"
+        systemctl restart "$1"
     fi
-done
+}
+
+if [ -f "$STAGE/bootstrap.bundle" ]; then
+    # The bundle must not be on disk until apt is finished. The agent's
+    # postinst starts the service and then restarts it, and an agent killed
+    # between the controller approving it and saving its certificate can never
+    # enrol again: the controller answers "already enrolled and active". With
+    # no bundle those early starts just exit, and the one below is the only
+    # one that enrols.
+    systemctl stop policy-node-agent.service 2>/dev/null || true
+    echo "  installing bootstrap bundle"
+    install -d -m 0755 /etc/policy-node-agent
+    install -m 0600 "$STAGE/bootstrap.bundle" /etc/policy-node-agent/bootstrap.bundle
+fi
+
+restart_if_present policy-engine.service
+if [ -f "$STAGE/bootstrap.bundle" ] && systemctl is-active --quiet policy-engine.service; then
+    # The agent reports the engine's rules once, as it connects. If the engine
+    # isn't answering yet it reports none, and the controller starts out with
+    # the wrong picture of the node.
+    port=$(systemctl show -p Environment --value policy-engine.service |
+        tr ' ' '\n' | sed -n 's/^POLICY_ENGINE_BIND_PORT=//p' | tail -n1)
+    for _ in $(seq 1 30); do
+        if (exec 3<>"/dev/tcp/127.0.0.1/${port:-8080}") 2>/dev/null; then break; fi
+        sleep 1
+    done
+fi
+restart_if_present policy-node-agent.service
 
 echo "  done"
 """ % {"stage": NODE_STAGE, "marker": HOSTS_MARKER}
@@ -436,6 +458,270 @@ def deploy_nodes(r: Runner, plan: NodePlan, targets: list[str], jobs: int) -> li
             if not success:
                 failed.append(target)
     return failed
+
+
+# ── keeping rules across a re-enrolment ──────────────────────────────────────
+#
+# A controller deletes every rule it doesn't know from a node that connects, and
+# it knows none for a node that has only just enrolled. So the engine keeping
+# its state.json is not enough: the rules have to be read before anything is
+# wiped and recreated through the controller once the node is back. (Adding them
+# on the node instead would lose TTLs and schedules, which the agent leaves out
+# of what it reports to the controller.)
+ENGINE_STATE = "/var/lib/policy-engine/state.json"
+AGENT_CERT = "/var/lib/policy-node-agent/controller-client.crt"
+
+_IFINDEX_MARK = "--ifindex--"
+_READ_STATE_CMD = (
+    f"if sudo test -f {ENGINE_STATE}; then sudo cat {ENGINE_STATE}; else echo '{{}}'; fi"
+    f" && echo && echo {_IFINDEX_MARK} && grep -H . /sys/class/net/*/ifindex"
+)
+
+# Values as the engine's serde writes them -> as the controller API takes them.
+_ACTIONS = {"Pass": "pass", "Drop": "drop", "Log": "log", "Inspect": "inspect"}
+_QUIC_VERSIONS = {0: None, 0xFFFFFFFF: "any", 0x00000001: "v1", 0x6B3343CF: "v2"}
+
+
+def _time_point(p: dict) -> dict:
+    return {"dayOfWeek": p["day_of_week"], "hour": p["hour"], "minute": p["minute"]}
+
+
+def _rule_input(params: dict, interface: str) -> dict:
+    """One state.json rule as the controller's CreateRuleInput, minus nodeId.
+
+    Raises KeyError for a value this script doesn't know, rather than
+    recreating a rule that means something else.
+    """
+    actions = []
+    for action, priority, extra in params["actions"]:
+        entry = {"action": _ACTIONS[action], "priority": priority}
+        if extra != "None":
+            entry["param"] = extra["Log"]["rate_limit_ns"] // 1_000_000
+        actions.append(entry)
+    rule = {
+        "interfaceName": interface,
+        "direction": params["direction"].lower(),
+        "srcCidr": params["src"],
+        "dstCidr": params["dst"],
+        "srcPort": params["sport"] or None,
+        "dstPort": params["dport"] or None,
+        "protocol": params["protocol"],
+        "sniPattern": params["sni"],
+        "quicVersion": _QUIC_VERSIONS[params["quic_version"]],
+        "srcMac": _mac(params["src_mac"]),
+        "dstMac": _mac(params["dst_mac"]),
+        "actionsJson": json.dumps(actions),
+        "expiresAfterSecs": params["expires_after_secs"],
+    }
+    schedule = params["schedule"]
+    if schedule:
+        rule["scheduleJson"] = json.dumps({
+            "timezone": schedule["timezone"],
+            "windows": [
+                {"start": _time_point(w["start"]), "end": _time_point(w["end"])}
+                for w in schedule["windows"]
+            ],
+        })
+    return {k: v for k, v in rule.items() if v is not None}
+
+
+def _mac(octets: list[int] | None) -> str | None:
+    return ":".join(f"{o:02x}" for o in octets) if octets else None
+
+
+def parse_engine_state(target: str, text: str) -> list[dict]:
+    """The rules in _READ_STATE_CMD's output, ready for the controller API."""
+    state_text, _, ifindex_text = text.partition(_IFINDEX_MARK)
+    state = json.loads(state_text)
+    names = {}
+    for line in ifindex_text.split():
+        path, _, index = line.rpartition(":")
+        names[int(index)] = path.split("/")[4]
+
+    rules = []
+    scopes = set()
+    for saved in state.get("rules", []):
+        params = saved["params"]
+        interface = names.get(params["ifindex"])
+        if interface is None:
+            # Not in force now either: the engine can't place it.
+            warn(f"{target}: rule {saved['id']} is for an interface that no longer "
+                 f"exists (ifindex {params['ifindex']}); it will not be restored")
+            continue
+        try:
+            rules.append(_rule_input(params, interface))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise DeployError(
+                f"{target}: can't convert rule {saved['id']} for the controller "
+                f"({type(exc).__name__}: {exc}); nothing has been changed"
+            ) from exc
+        scopes.add((interface, params["direction"]))
+
+    # The rules are gone from the moment the node connects until they are
+    # recreated. With a default of drop that can cut the node off from the
+    # controller, and then nothing can recreate them.
+    for default in state.get("iface_default_actions", []):
+        scope = (default["interface"], default["direction"])
+        if default["action"] == "Drop" and scope in scopes:
+            raise DeployError(
+                f"{target}: {scope[0]} {scope[1].lower()} drops by default and has rules. "
+                "Re-enrolling removes the rules for a few seconds, which could cut the "
+                "node off for good. Set that default to pass first, or use --wipe-state "
+                "to drop the rules and the default. Nothing has been changed."
+            )
+    return rules
+
+
+@dataclass
+class SavedRules:
+    """Rules read from the nodes before a re-enrolment, and the local file they
+    are kept in until every one of them is back."""
+
+    by_target: dict[str, list[dict]]
+    path: Path | None = None
+
+    def __bool__(self) -> bool:
+        return bool(self.by_target)
+
+
+def save_rules(r: Runner, ssh_opts: list[str], targets: list[str]) -> SavedRules:
+    """Read every node's rules. Call before wiping anything: it raises if a node
+    can't be read. Works with the engine stopped, as it reads its saved state."""
+    step("Nodes: saving rules (a re-enrolment deletes them)")
+    by_target: dict[str, list[dict]] = {}
+    for target in targets:
+        try:
+            proc = r.run(["ssh", *ssh_opts, target, _READ_STATE_CMD], capture=True)
+        except subprocess.CalledProcessError as exc:
+            raise DeployError(
+                f"could not read the rules on {target}, so nothing has been changed: "
+                f"{(exc.stderr or '').strip()}"
+            ) from exc
+        if proc is None:
+            continue
+        rules = parse_engine_state(target, proc.stdout)
+        print(f"   {target}: {len(rules)} rule(s)")
+        if rules:
+            by_target[target] = rules
+    if not by_target:
+        return SavedRules({})
+    fd, name = tempfile.mkstemp(prefix="pe-rules.", suffix=".json")
+    with os.fdopen(fd, "w") as f:
+        json.dump(by_target, f, indent=2)
+    ok(f"saved to {name} until they are restored")
+    return SavedRules(by_target, Path(name))
+
+
+# Runs on the controller host. The request arrives on stdin, which keeps the
+# token out of the process table. A create fails while the node isn't connected
+# or still has the old copy of the rule, so keep trying until the deadline.
+_CREATE_RULES_SCRIPT = r"""
+import json, sys, time, urllib.error, urllib.request
+
+req = json.load(sys.stdin)
+query = "mutation($input: CreateRuleInput!) { createRule(input: $input) { id } }"
+deadline = time.monotonic() + req["timeout"]
+
+
+def create(rule):
+    body = json.dumps({"query": query, "variables": {"input": rule}}).encode()
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + req["token"]}
+    http = urllib.request.Request(req["url"], data=body, headers=headers)
+    try:
+        with urllib.request.urlopen(http, timeout=30) as resp:
+            errors = json.load(resp).get("errors")
+    except (OSError, ValueError) as exc:
+        return str(exc)
+    return "; ".join(e["message"] for e in errors) if errors else None
+
+
+results = []
+for rule in req["rules"]:
+    while True:
+        error = create(rule)
+        if error and "identical match criteria already exists" in error:
+            error = None
+        if error is None or time.monotonic() >= deadline:
+            break
+        time.sleep(2)
+    results.append(error)
+print(json.dumps(results))
+"""
+
+
+def _enrolled_node_id(r: Runner, ssh_opts: list[str], target: str, timeout: int) -> str | None:
+    """The id the node enrolled under (its certificate's CN), once it has one."""
+    deadline = time.monotonic() + timeout
+    while True:
+        cert = r.run(
+            ["ssh", *ssh_opts, target, f"sudo cat {AGENT_CERT}"], capture=True, check=False
+        )
+        if cert is not None and cert.returncode == 0 and cert.stdout:
+            subject = r.run(
+                ["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253"],
+                capture=True, check=False, stdin_text=cert.stdout,
+            )
+            if subject is not None and "CN=" in subject.stdout:
+                return subject.stdout.strip().rpartition("CN=")[2]
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(2)
+
+
+def restore_rules(
+    r: Runner,
+    host: ControllerHost,
+    api: str,
+    token: str,
+    ssh_opts: list[str],
+    saved: SavedRules,
+    skip: list[str],
+    timeout: int,
+) -> list[str]:
+    """Recreate saved rules through the controller, which pushes them to the
+    nodes. Returns the targets that don't have all their rules back; `skip` are
+    ones whose deploy failed, which count as such. The saved file is deleted
+    only when everything is back."""
+    if not saved:
+        return []
+    step("Restoring rules through the controller")
+    incomplete = []
+    for target, rules in saved.by_target.items():
+        if target in skip:
+            warn(f"{target}: deploy failed, so its {len(rules)} rule(s) were not restored")
+            incomplete.append(target)
+            continue
+        node_id = _enrolled_node_id(r, ssh_opts, target, timeout)
+        if node_id is None:
+            warn(f"{target}: did not enrol within {timeout}s, so its {len(rules)} rule(s) "
+                 "were not restored (check: journalctl -u policy-node-agent)")
+            incomplete.append(target)
+            continue
+        proc = host.run(
+            ["python3", "-c", _CREATE_RULES_SCRIPT],
+            capture=True,
+            check=False,
+            stdin_text=json.dumps({
+                "url": f"{api.rstrip('/')}/graphql",
+                "token": token,
+                "timeout": timeout,
+                "rules": [{**rule, "nodeId": node_id} for rule in rules],
+            }),
+        )
+        try:
+            errors = [e for e in json.loads(proc.stdout) if e]
+        except (json.JSONDecodeError, AttributeError):
+            errors = [(proc.stderr if proc else "").strip() or "no answer"] * len(rules)
+        if errors:
+            warn(f"{target}: {len(errors)} of {len(rules)} rule(s) not restored: {errors[0]}")
+            incomplete.append(target)
+        else:
+            ok(f"{target}: {len(rules)} rule(s) restored")
+    if incomplete:
+        warn(f"the saved rules are still in {saved.path}")
+    elif saved.path:
+        saved.path.unlink(missing_ok=True)
+    return incomplete
 
 
 # ── controller API helpers ───────────────────────────────────────────────────

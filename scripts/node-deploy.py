@@ -14,7 +14,9 @@ Two modes:
     let it enrol from scratch. Use for a brand-new node, or one that has to
     move to a different controller. The node comes back with a NEW id — its old
     controller entry goes stale — so this is not the way to pick up a new
-    build. Engine state survives unless you pass --wipe-state.
+    build. Engine state survives unless you pass --wipe-state; rules are
+    recreated through the controller, since it deletes ones it doesn't know, so
+    a node that has rules needs controller access (--controller-ssh or --token).
 
 The bundle for a reinstall either gets minted for you (needs to reach a
 controller, locally or via --controller-ssh) or is supplied with --bundle.
@@ -61,12 +63,15 @@ from pe_deploy import (
     DeployError,
     NodePlan,
     Runner,
+    SavedRules,
     create_bundle,
     deploy_nodes,
     log,
     mint_token,
     ok,
     resolve_node_debs,
+    restore_rules,
+    save_rules,
     step,
     verify_checkin,
     warn,
@@ -285,7 +290,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--verify-timeout",
         type=int,
         default=60,
-        help="seconds to wait for nodes to check in (default: %(default)s)",
+        help="seconds to wait for nodes to check in, and for each node's rules to "
+        "be restored (default: %(default)s)",
     )
     p.add_argument(
         "-j", "--jobs",
@@ -320,13 +326,25 @@ def main(argv: list[str]) -> int:
     for d in node_debs:
         print(f"   {d.name}")
 
+    ssh_opts = shlex.split(args.ssh_opts)
+    rules = SavedRules({})
+    if enrolling and not args.wipe_state:
+        rules = save_rules(r, ssh_opts, args.nodes)
+
     # Only talk to the controller when there's a reason to: minting a bundle,
-    # or verifying the nodes came back. An upgrade with neither needs nothing.
+    # restoring rules, or verifying the nodes came back. An upgrade with none of
+    # those needs nothing.
     token: str | None = None
-    if enrolling and not args.bundle:
+    if enrolling and (not args.bundle or (rules and args.controller_ssh)):
         token = resolve_token(args, host)
-    elif not args.no_verify:
+    elif rules or not args.no_verify:
         token = args.token or os.environ.get(TOKEN_ENV)
+    if rules and not token:
+        raise DeployError(
+            f"{' '.join(rules.by_target)}: re-enrolling deletes the rules there, and "
+            "restoring them needs the controller: pass --controller-ssh or --token, or "
+            f"--wipe-state to drop them. Nothing has been changed (copy: {rules.path})"
+        )
 
     # Baseline for the check-in poll, off the controller's own clock.
     started = host.now_utc()
@@ -342,7 +360,7 @@ def main(argv: list[str]) -> int:
 
         plan = NodePlan(
             debs=node_debs,
-            ssh_opts=shlex.split(args.ssh_opts),
+            ssh_opts=ssh_opts,
             bundle_path=bundle_path,
             wipe_state=args.wipe_state,
             wipe_identity=enrolling,
@@ -370,6 +388,10 @@ def main(argv: list[str]) -> int:
                 f"{DIM}  not verifying check-in (no controller access configured); "
                 f"on each node: systemctl status policy-node-agent{RESET}"
             )
+        unrestored = restore_rules(
+            r, host, args.controller_api, token or "", ssh_opts, rules, failed,
+            args.verify_timeout,
+        )
     finally:
         if args.keep_bundle and minted_path.exists() and minted_path.stat().st_size:
             log(f"bundle kept at {minted_path}")
@@ -390,6 +412,9 @@ def main(argv: list[str]) -> int:
     print(f"  nodes:          {' '.join(args.nodes)}")
     if failed:
         print(f"{RED}  failed:         {' '.join(failed)}{RESET}")
+    if unrestored:
+        print(f"{RED}  rules missing:  {' '.join(unrestored)} (saved in {rules.path}){RESET}")
+    if failed or unrestored:
         return 1
 
     ok(f"all {len(args.nodes)} node(s) deployed")
