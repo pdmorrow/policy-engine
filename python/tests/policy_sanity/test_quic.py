@@ -10,6 +10,9 @@ Tests:
 - Plain UDP rules without QUIC filter have no quic_version
 - A QUIC-version DROP rule still applies to a flow whose first datagram was
   not QUIC (the verdict cache must not keep that datagram's PASS)
+- A QUIC 'any' rule doesn't match SSDP or binary data whose first byte looks like
+  a QUIC short or long header, but still covers short headers on UDP/443 and
+  on flows whose long header it has seen
 """
 
 import logging
@@ -211,13 +214,21 @@ class TestQuicRuleOutput:
 # Sends COUNT UDP datagrams from one fixed source port, so they share a
 # 5-tuple.  KIND selects the payload: "plain" starts with 0x00 (not QUIC);
 # "initial" is a QUIC v1 long header (0xc0 + version 0x00000001), which is all
-# the datapath's QUIC detection reads.
+# the datapath's QUIC detection reads; "short" is a QUIC short header; "ssdp" is
+# an SSDP search, whose leading 'M' (0x4d) has the same top bits as "short";
+# "binary" has a long header's top bits but no known version after them.
 _UDP_SENDER = """
 import socket, time
 
 DST, SPORT, DPORT, KIND, COUNT = {dst!r}, {sport}, {dport}, {kind!r}, {count}
 if KIND == 'initial':
     payload = bytes([0xc0, 0, 0, 0, 1]) + bytes(1195)
+elif KIND == 'short':
+    payload = bytes([0x40]) + bytes(63)
+elif KIND == 'ssdp':
+    payload = b'M-SEARCH * HTTP/1.1\\r\\nMAN: "ssdp:discover"\\r\\n\\r\\n'
+elif KIND == 'binary':
+    payload = bytes([0xe7, 0x93, 0x1c, 0x5b, 0xa8]) * 12
 else:
     payload = bytes(64)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -231,13 +242,16 @@ s.close()
 
 _QUIC_SPORT = 41443
 _QUIC_DPORT = 443
+_SSDP_DPORT = 1900
 _DATAGRAMS = 3
 
 
-def _quic_drops(policy_client, if_name, direction, sender, dst, kind) -> int:
+def _quic_drops(
+    policy_client, if_name, direction, sender, dst, kind, dport=_QUIC_DPORT
+) -> int:
     before = policy_client.get_stats(if_name, direction=direction).global_stats
     script = _UDP_SENDER.format(
-        dst=str(dst), sport=_QUIC_SPORT, dport=_QUIC_DPORT, kind=kind, count=_DATAGRAMS
+        dst=str(dst), sport=_QUIC_SPORT, dport=dport, kind=kind, count=_DATAGRAMS
     )
     sender.ssh_command_with_stdin("python3 -", stdin_data=script, timeout=15)
     time.sleep(0.5)
@@ -329,4 +343,93 @@ class TestQuicVerdictCache:
         assert initial >= _DATAGRAMS, (
             f"QUIC v1 Initials got {initial}/{_DATAGRAMS} drops: they reused the "
             f"PASS cached for the flow's non-QUIC datagrams"
+        )
+
+
+class TestQuicShortHeader:
+    """What a QUIC 'any' DROP rule does with QUIC-like packets of no known version.
+
+    Without a version, one bit tells QUIC from other UDP.  Every ASCII letter and
+    half of random first bytes have it set, so SSDP and binary data used to be
+    dropped as QUIC.
+    """
+
+    def _check(self, policy_client, interface, if_name, direction, sender, dst):
+        for rule_id, dport in ((98082, _SSDP_DPORT), (98083, _QUIC_DPORT)):
+            result = policy_client.add_rule(
+                AddRuleOptions(
+                    interface=interface,
+                    protocol="udp",
+                    dport=dport,
+                    actions=[("drop", 0)],
+                    rule_id=rule_id,
+                    quic_version="any",
+                ),
+                direction=direction,
+            )
+            assert result.success, f"Failed to add QUIC DROP rule: {result.message}"
+
+        args = (policy_client, if_name, direction, sender, dst)
+
+        ssdp = _quic_drops(*args, "ssdp", dport=_SSDP_DPORT)
+        assert ssdp == 0, f"SSDP is not QUIC and should pass, got {ssdp} drops"
+
+        binary = _quic_drops(*args, "binary", dport=_SSDP_DPORT)
+        assert binary == 0, (
+            f"binary data with no QUIC version should pass, got {binary} drops"
+        )
+
+        # Same 5-tuple: the non-QUIC datagrams' PASS must not stick to the flow, and
+        # the Initials' DROP must, as nothing else marks "short" as QUIC here.
+        initial = _quic_drops(*args, "initial", dport=_SSDP_DPORT)
+        assert initial >= _DATAGRAMS, (
+            f"Initials off port 443 got {initial}/{_DATAGRAMS} drops"
+        )
+        short = _quic_drops(*args, "short", dport=_SSDP_DPORT)
+        assert short >= _DATAGRAMS, (
+            f"short headers after Initials got {short}/{_DATAGRAMS} drops"
+        )
+
+        # No Initial seen on this flow: port 443 alone identifies it.
+        short_443 = _quic_drops(*args, "short")
+        assert short_443 >= _DATAGRAMS, (
+            f"short headers on UDP/443 got {short_443}/{_DATAGRAMS} drops"
+        )
+
+    def test_ingress_quic_any_drop_ignores_other_udp(
+        self,
+        nodes,
+        policy_client,
+        attached_ingress,
+        clean_ingress_rules,
+        server_interface,
+        server_ip_v4,
+    ):
+        """The client sends to the server's XDP ingress."""
+        self._check(
+            policy_client,
+            attached_ingress,
+            server_interface.if_name,
+            "ingress",
+            nodes["client"],
+            server_ip_v4,
+        )
+
+    def test_egress_quic_any_drop_ignores_other_udp(
+        self,
+        nodes,
+        policy_client,
+        attached_egress,
+        clean_egress_rules,
+        server_interface,
+        client_ip_v4,
+    ):
+        """Egress mirror: the server sends through its TC egress program."""
+        self._check(
+            policy_client,
+            attached_egress,
+            server_interface.if_name,
+            "egress",
+            nodes["server"],
+            client_ip_v4,
         )
