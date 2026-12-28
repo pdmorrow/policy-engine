@@ -203,7 +203,7 @@ export default function RuleCreator({ nodeId, interfaceName, direction, suricata
               value={srcCidr}
               onChange={(e) => setSrcCidr(e.target.value)}
               placeholder="e.g. 10.0.0.0/8"
-              className={`w-full bg-gray-700 border rounded px-2 py-1 text-xs focus:outline-none focus:border-blue-500 ${
+              className={`w-full bg-gray-700 border rounded px-2 py-1 text-xs font-mono focus:outline-none focus:border-blue-500 ${
                 srcCidr && !validateCidr(srcCidr) ? 'border-red-600' : 'border-gray-600'
               }`}
             />
@@ -214,7 +214,7 @@ export default function RuleCreator({ nodeId, interfaceName, direction, suricata
               value={dstCidr}
               onChange={(e) => setDstCidr(e.target.value)}
               placeholder="e.g. 192.168.1.0/24"
-              className={`w-full bg-gray-700 border rounded px-2 py-1 text-xs focus:outline-none focus:border-blue-500 ${
+              className={`w-full bg-gray-700 border rounded px-2 py-1 text-xs font-mono focus:outline-none focus:border-blue-500 ${
                 dstCidr && !validateCidr(dstCidr) ? 'border-red-600' : 'border-gray-600'
               }`}
             />
@@ -231,7 +231,7 @@ export default function RuleCreator({ nodeId, interfaceName, direction, suricata
               value={srcPort}
               onChange={(e) => setSrcPort(e.target.value)}
               placeholder="0 = any"
-              className="w-full bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs focus:outline-none focus:border-blue-500"
+              className="w-full bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs font-mono focus:outline-none focus:border-blue-500"
             />
           </div>
           <div>
@@ -243,7 +243,7 @@ export default function RuleCreator({ nodeId, interfaceName, direction, suricata
               value={dstPort}
               onChange={(e) => setDstPort(e.target.value)}
               placeholder="0 = any"
-              className="w-full bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs focus:outline-none focus:border-blue-500"
+              className="w-full bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs font-mono focus:outline-none focus:border-blue-500"
             />
           </div>
           <div>
@@ -266,7 +266,7 @@ export default function RuleCreator({ nodeId, interfaceName, direction, suricata
             value={sniPattern}
             onChange={(e) => setSniPattern(e.target.value)}
             placeholder="e.g. *.example.com"
-            className="w-full bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs focus:outline-none focus:border-blue-500"
+            className="w-full bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs font-mono focus:outline-none focus:border-blue-500"
           />
           <p className="text-[11px] text-gray-500 mt-1">
             Matches the server name in TLS (TCP) or QUIC (UDP) handshakes. Leave blank to ignore SNI.
@@ -280,7 +280,7 @@ export default function RuleCreator({ nodeId, interfaceName, direction, suricata
               value={quicVersion}
               onChange={(e) => setQuicVersion(e.target.value)}
               placeholder="e.g. 1"
-              className="w-full bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs focus:outline-none focus:border-blue-500"
+              className="w-full bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs font-mono focus:outline-none focus:border-blue-500"
             />
           </div>
         )}
@@ -292,7 +292,7 @@ export default function RuleCreator({ nodeId, interfaceName, direction, suricata
               value={srcMac}
               onChange={(e) => setSrcMac(e.target.value)}
               placeholder="aa:bb:cc:dd:ee:ff"
-              className={`w-full bg-gray-700 border rounded px-2 py-1 text-xs focus:outline-none focus:border-blue-500 ${
+              className={`w-full bg-gray-700 border rounded px-2 py-1 text-xs font-mono focus:outline-none focus:border-blue-500 ${
                 srcMac && !validateMac(srcMac) ? 'border-red-600' : 'border-gray-600'
               }`}
             />
@@ -303,7 +303,7 @@ export default function RuleCreator({ nodeId, interfaceName, direction, suricata
               value={dstMac}
               onChange={(e) => setDstMac(e.target.value)}
               placeholder="aa:bb:cc:dd:ee:ff"
-              className={`w-full bg-gray-700 border rounded px-2 py-1 text-xs focus:outline-none focus:border-blue-500 ${
+              className={`w-full bg-gray-700 border rounded px-2 py-1 text-xs font-mono focus:outline-none focus:border-blue-500 ${
                 dstMac && !validateMac(dstMac) ? 'border-red-600' : 'border-gray-600'
               }`}
             />

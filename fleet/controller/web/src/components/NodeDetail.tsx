@@ -564,7 +564,7 @@ export default function NodeDetail({ nodeId, onBack, initialTab }: Props) {
                       ] as [string, string, string?][]).map(([k, v, tip]) => (
                         <div key={k} className="contents">
                           <dt className="text-gray-500" title={tip}>{k}</dt>
-                          <dd className="text-gray-200 break-all">{v}</dd>
+                          <dd className={`text-gray-200 break-all ${k === 'Node ID' || k === 'DMI UUID' ? 'font-mono' : ''}`}>{v}</dd>
                         </div>
                       ))}
                     </dl>
@@ -903,14 +903,14 @@ export default function NodeDetail({ nodeId, onBack, initialTab }: Props) {
                       if (!parsed) {
                         return (
                           <tr key={i} className="border-t border-gray-800">
-                            <td className="px-2 py-0.5 text-gray-500">{new Date(ev.ts).toLocaleTimeString()}</td>
+                            <td className="px-2 py-0.5 text-gray-500 font-mono">{new Date(ev.ts).toLocaleTimeString()}</td>
                             <td colSpan={7} className="px-2 py-0.5 text-gray-400 font-mono">{ev.text}</td>
                           </tr>
                         )
                       }
                       return (
                         <tr key={i} className="border-t border-gray-800 hover:bg-gray-800/50">
-                          <td className="px-2 py-0.5 text-gray-500 whitespace-nowrap">{fmtEventTime(parsed.timestamp_ns)}</td>
+                          <td className="px-2 py-0.5 text-gray-500 whitespace-nowrap font-mono">{fmtEventTime(parsed.timestamp_ns)}</td>
                           <td className="px-2 py-0.5">
                             <span className={`text-[10px] font-bold ${parsed.direction === 'INGRESS' ? 'text-cyan-400' : 'text-orange-400'}`}>
                               {parsed.direction === 'INGRESS' ? 'IN' : 'OUT'}

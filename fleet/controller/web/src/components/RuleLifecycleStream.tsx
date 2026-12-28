@@ -201,7 +201,7 @@ export default function RuleLifecycleStream({ nodeId, onCountChange }: Props) {
                     {ev.event_type}
                   </td>
                   <td className="px-3 py-1 text-gray-300 font-mono">{ev.rule_id}</td>
-                  <td className="px-3 py-1 text-gray-300">{ev.interface_name}</td>
+                  <td className="px-3 py-1 text-gray-300 font-mono">{ev.interface_name}</td>
                   <td className="px-3 py-1 text-gray-400">{ev.direction}</td>
                   <td className="px-3 py-1 text-gray-500">{ev.reason ?? '—'}</td>
                 </tr>

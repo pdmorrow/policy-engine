@@ -367,7 +367,7 @@ export default function EnrollmentQueue() {
                 Submitted {relTime(node.enrolledAt)}
                 {node.agentVersion && ` · agent v${node.agentVersion}`}
                 {node.tpmBacked && ' · TPM'}
-                {node.dmiUuid && ` · ${node.dmiUuid}`}
+                {node.dmiUuid && <> · <span className="font-mono">{node.dmiUuid}</span></>}
               </div>
             </div>
           </div>

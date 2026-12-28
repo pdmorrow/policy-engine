@@ -72,6 +72,11 @@ endif
 	# Controller web UI → policy-controller-web package
 	install -d $(CURDIR)/debian/policy-controller-web/usr/share/policy-controller/web
 	cp -r fleet/controller/web/dist/* $(CURDIR)/debian/policy-controller-web/usr/share/policy-controller/web/
+	# The bundled fonts' licence (OFL) has to be shipped with them
+	for f in inter jetbrains-mono; do \
+		install -D -m 644 fleet/controller/web/node_modules/@fontsource-variable/$$f/LICENSE \
+			$(CURDIR)/debian/policy-controller-web/usr/share/doc/policy-controller-web/LICENSE.$$f || exit 1; \
+	done
 	# Node agent binary + systemd unit → policy-node-agent package
 	install -D -m 755 target/release/policy-node-agent $(CURDIR)/debian/policy-node-agent/usr/bin/policy-node-agent
 	install -D -m 644 debian/policy-node-agent.service $(CURDIR)/debian/policy-node-agent/usr/lib/systemd/system/policy-node-agent.service

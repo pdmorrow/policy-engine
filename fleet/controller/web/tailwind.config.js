@@ -1,3 +1,5 @@
+import defaultTheme from 'tailwindcss/defaultTheme'
+
 /** @type {import('tailwindcss').Config} */
 
 // Theme-aware palette. Every shade resolves to a CSS variable defined in
@@ -17,6 +19,16 @@ export default {
   content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
   theme: {
     extend: {
+      // Bundled by src/main.tsx. Labels and prose use font-sans; anything
+      // compared character by character (addresses, ports, IDs) uses font-mono.
+      fontFamily: {
+        sans: ['"Inter Variable"', ...defaultTheme.fontFamily.sans],
+        // Ligatures off: JetBrains Mono squeezes the '::' in IPv6 addresses.
+        mono: [
+          ['"JetBrains Mono Variable"', ...defaultTheme.fontFamily.mono],
+          { fontFeatureSettings: '"calt" 0' },
+        ],
+      },
       colors: {
         gray: themed('gray'),
         blue: themed('blue'),

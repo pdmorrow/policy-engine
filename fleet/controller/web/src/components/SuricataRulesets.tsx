@@ -207,7 +207,7 @@ export default function SuricataRulesets() {
           <div className="flex items-center gap-2">
             <span className="font-mono text-sm text-gray-200">{rs.filename}</span>
             <span className="text-xs text-gray-500">
-              {rs.ruleCount} rules · sha256 {rs.sha256.slice(0, 12)}…
+              {rs.ruleCount} rules · sha256 <span className="font-mono">{rs.sha256.slice(0, 12)}…</span>
             </span>
             <span className="ml-auto inline-flex gap-1.5">
               <button

@@ -224,14 +224,14 @@ export default function RuleList({ rules, direction, nodeId, interfaceName, onRe
         <tbody>
           {filtered.map((r) => (
             <tr key={r.id} className="border-t border-gray-800 hover:bg-gray-800/50">
-              <td className="px-2 py-1 text-gray-300">{r.srcCidr ?? 'any'}</td>
-              <td className="px-2 py-1 text-gray-300">{r.dstCidr ?? 'any'}</td>
-              <td className="px-2 py-1 text-gray-400">
+              <td className="px-2 py-1 font-mono text-gray-300">{r.srcCidr ?? 'any'}</td>
+              <td className="px-2 py-1 font-mono text-gray-300">{r.dstCidr ?? 'any'}</td>
+              <td className="px-2 py-1 font-mono text-gray-400">
                 {r.srcPort ?? '*'}:{r.dstPort ?? '*'}
               </td>
               <td className="px-2 py-1 text-gray-400 uppercase">{getProtocolName(r.protocol)}</td>
-              <td className="px-2 py-1 text-gray-400">{r.sniPattern ?? '—'}</td>
-              <td className="px-2 py-1 text-gray-500">
+              <td className="px-2 py-1 font-mono text-gray-400">{r.sniPattern ?? '—'}</td>
+              <td className="px-2 py-1 font-mono text-gray-500">
                 {r.srcMac || r.dstMac
                   ? `${r.srcMac ?? '*'} / ${r.dstMac ?? '*'}`
                   : '—'}
