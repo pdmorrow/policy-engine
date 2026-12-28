@@ -54,6 +54,10 @@
 #define QUIC_VERSION_V1 0x00000001U  /* RFC 9000 QUIC v1 */
 #define QUIC_VERSION_V2 0x6b3343cfU  /* RFC 9369 QUIC v2 */
 
+/* The UDP port on which packets are taken for QUIC without a version we know:
+ * short headers and other versions' long headers (see parse_quic_flags) */
+#define QUIC_PORT 443
+
 /*
  * Negative return values from parse_packet / tc_parse_packet and the
  * parse_ipv4 / parse_ipv6 helpers they call.
@@ -1441,32 +1445,51 @@ static __always_inline int match_mac(const __u8 *pkt_src, const __u8 *pkt_dst,
 /*
  * Try to detect QUIC and set FLOW_FLAG_QUIC / FLOW_FLAG_QUIC_V1/V2 in *flags.
  * udp_payload_off: byte offset of the first UDP payload byte from data start.
+ * sport / dport: UDP ports, host byte order.
+ *
+ * A long header with a version we know (v1, v2) is recognised on any port: with
+ * the version field, 34 bits have to agree.  Anything else has nothing to go on
+ * but the fixed bit, which half of random payloads and every ASCII letter have
+ * set (SSDP's "M-SEARCH" and "NOTIFY", SIP), so short headers and long headers
+ * with other versions only count on QUIC_PORT, at either end.
+ *
+ * QUIC v1/v2 on another port still gets a cacheable rule's verdict for its
+ * short headers, from the cache entry seeded by the flow's long headers.
+ *
  * Reads 5 bytes: 1 (first-byte header) + 4 (version field in Long Header).
  * Kept __always_inline so it is inlined into its caller's noinline frame and
  * avoids an extra BPF-to-BPF call on the UDP path.
  */
 static __always_inline void parse_quic_flags(void *data, const void *data_end,
-                                             __u32 udp_payload_off,
-                                             __u16 *flags) {
+                                             __u32 udp_payload_off, __u16 sport,
+                                             __u16 dport, __u16 *flags) {
   __u8 *p = (__u8 *)data + udp_payload_off;
   if ((void *)(p + 5) > data_end)
     return;
 
   __u8 first = p[0];
 
-  /* Long Header: bit 7=1 (long), fixed bit 6=1 → mask 0xC0 matches 0xC0 */
-  if ((first & 0xC0) == 0xC0) {
+  /* Fixed bit: set in every QUIC v1/v2 packet but Version Negotiation */
+  if (!(first & 0x40))
+    return;
+
+  /* Bit 7: long header, with a version field */
+  if (first & 0x80) {
     __u32 version =
         ((__u32)p[1] << 24) | ((__u32)p[2] << 16) | ((__u32)p[3] << 8) | p[4];
-    *flags |= FLOW_FLAG_QUIC;
-    if (version == QUIC_VERSION_V1)
-      *flags |= FLOW_FLAG_QUIC_V1;
-    else if (version == QUIC_VERSION_V2)
-      *flags |= FLOW_FLAG_QUIC_V2;
-  } else if ((first & 0xC0) == 0x40) {
-    /* Short Header (1-RTT): bit 7=0, fixed bit 6=1 — no version field */
-    *flags |= FLOW_FLAG_QUIC;
+    if (version == QUIC_VERSION_V1) {
+      *flags |= FLOW_FLAG_QUIC | FLOW_FLAG_QUIC_V1;
+      return;
+    }
+    if (version == QUIC_VERSION_V2) {
+      *flags |= FLOW_FLAG_QUIC | FLOW_FLAG_QUIC_V2;
+      return;
+    }
   }
+
+  /* Short header, or a version we don't know */
+  if (sport == QUIC_PORT || dport == QUIC_PORT)
+    *flags |= FLOW_FLAG_QUIC;
 }
 
 /*
@@ -1710,7 +1733,7 @@ static __noinline int parse_ipv4(void *data, const void *data_end, int l3_off,
      * Temporary variable avoids taking address of packed struct member. */
     __u16 f = key->flags;
     __u32 pay_off = (__u32)l4_off + (__u32)sizeof(struct udphdr);
-    parse_quic_flags(data, data_end, pay_off, &f);
+    parse_quic_flags(data, data_end, pay_off, key->sport, key->dport, &f);
     key->flags = f;
   } else if (key->protocol == IPPROTO_ICMP) {
     if (l4_len < sizeof(struct icmphdr))
@@ -1781,7 +1804,7 @@ static __noinline int parse_ipv6(void *data, const void *data_end, int l3_off,
     key->dport = bpf_ntohs(udph->dest);
     __u16 f = key->flags;
     __u32 pay_off = (__u32)l4_off + (__u32)sizeof(struct udphdr);
-    parse_quic_flags(data, data_end, pay_off, &f);
+    parse_quic_flags(data, data_end, pay_off, key->sport, key->dport, &f);
     key->flags = f;
   } else if (key->protocol == IPPROTO_ICMPV6) {
     if (l4_len < sizeof(struct icmp6hdr))

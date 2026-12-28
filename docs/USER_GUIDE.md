@@ -293,6 +293,19 @@ policy-client rule add --direction ingress --quic-version v2 --action drop:0
 policy-client rule add --direction ingress --quic-version any --action drop:0
 ```
 
+QUIC v1 and v2 long headers (the handshake) are recognised on any UDP port. The
+short headers that follow carry no version, and they and long headers with an
+unknown version can't be told apart from other UDP reliably, so `any` matches
+those only on port 443 (source or destination). Otherwise SSDP, or binary data
+that happens to start with the right bits, would match too. On other ports,
+connections using an unknown version are not matched at all, and for v1 and v2:
+
+- `drop` and `pass` rules still cover the whole connection, because the verdict
+  reached on the handshake is cached for the flow. Changing any rule clears that
+  cache, so connections opened before the last change are not matched.
+- `log` rules, and rules that also match on MAC address, are evaluated per packet
+  and see only the long-header packets.
+
 ### MAC Address Matching
 
 Match on Layer 2 source or destination MAC address:

@@ -105,7 +105,8 @@ pub struct FlowKey {
 
 /// Bit flag: packet is a non-first IP fragment
 pub const FLOW_FLAG_FRAGMENT: u16 = 1 << 0;
-/// Bit flag: packet is QUIC (UDP payload with QUIC long or short header)
+/// Bit flag: packet is QUIC (UDP payload with a QUIC v1/v2 long header, or
+/// any QUIC-like header on port 443)
 pub const FLOW_FLAG_QUIC: u16 = 1 << 1;
 /// Bit flag: QUIC long-header with version == 0x00000001 (RFC 9000)
 pub const FLOW_FLAG_QUIC_V1: u16 = 1 << 2;
