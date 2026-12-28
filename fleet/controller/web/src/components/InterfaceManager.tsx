@@ -524,7 +524,7 @@ export default function InterfaceManager({
                 <td className={`px-3 py-1.5 font-medium ${linkStateColor(iface.linkState)}`}>
                   <span title={`MAC: ${iface.macAddress ?? 'unknown'}`}>{iface.linkState}</span>
                 </td>
-                <td className="px-3 py-1.5 text-gray-400">
+                <td className="px-3 py-1.5 font-mono text-gray-400">
                   {addrs.length === 0
                     ? '—'
                     : addrs.map((a) => `${a.address}/${a.prefix_len}`).join(', ')}

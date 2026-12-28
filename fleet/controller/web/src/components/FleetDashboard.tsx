@@ -199,11 +199,10 @@ export default function FleetDashboard({ selectedNode, onSelectNode }: FleetDash
                       {nodeDisplayName(node)}
                     </button>
                     <div className="text-gray-600 text-xs">
-                      {node.hostname
-                        ? [node.label, shortId(node.id)].filter(Boolean).join(' · ')
-                        : node.label
-                          ? shortId(node.id)
-                          : ''}
+                      {node.hostname && node.label && `${node.label} · `}
+                      {(node.hostname || node.label) && (
+                        <span className="font-mono">{shortId(node.id)}</span>
+                      )}
                     </div>
                     <span className="inline-flex gap-2">
                       {node.tpmBacked && (
@@ -236,7 +235,7 @@ export default function FleetDashboard({ selectedNode, onSelectNode }: FleetDash
                   </td>
 
                   {/* Agent version */}
-                  <td className="px-4 py-2 text-gray-400">
+                  <td className="px-4 py-2 text-gray-400 normal-nums">
                     {node.agentVersion ?? '—'}
                   </td>
 
