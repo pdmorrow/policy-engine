@@ -6,14 +6,15 @@ services:
       dockerfile: policy-engine/docker/policy-controller/Dockerfile
       args:
         DEB: policy-controller_0.1.0_amd64.deb
+        WEB_DEB: policy-controller-web_0.1.0_all.deb
     ports:
       - "8443:8443"   # Operator API (HTTP/GraphQL + web UI)
       - "7776:7776"   # Enrollment gRPC (TLS)
       - "7777:7777"   # Node Management gRPC (mTLS)
     volumes:
-      # Config and CA key are host-provided; never baked into the image
+      # Config is host-provided; never baked into the image
       - /etc/policy-controller:/etc/policy-controller:ro
-      # SQLite database persists across container restarts
+      # SQLite database, CA key and CA certificate; keep these across upgrades
       - /var/lib/policy-controller:/var/lib/policy-controller
     environment:
       RUST_LOG: "info"

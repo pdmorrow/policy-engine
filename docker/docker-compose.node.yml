@@ -6,6 +6,13 @@ services:
       dockerfile: policy-engine/docker/policy-engine/Dockerfile
       args:
         DEB: policy-engine_0.1.0_amd64.deb
+    # The engine takes its listen address from these flags or config.toml, not
+    # from the environment. The flags override config.toml.
+    command:
+      - "--host"
+      - "${POLICY_ENGINE_BIND_ADDR:-0.0.0.0}"
+      - "--port"
+      - "${POLICY_ENGINE_BIND_PORT:-8080}"
     network_mode: host
     cap_add:
       - CAP_BPF
@@ -19,10 +26,11 @@ services:
       - /var/lib/policy-engine:/var/lib/policy-engine
       - /var/log/policy-engine:/var/log/policy-engine
     environment:
-      POLICY_ENGINE_BIND_ADDR: "0.0.0.0"
-      POLICY_ENGINE_BIND_PORT: "8080"
       RUST_LOG: "info"
-      # Set POLICY_ENGINE_API_TOKEN via a .env file or Docker secret; do not hardcode here
+      # Passed through only if set in the shell or a .env file; do not hardcode
+      # it here. policy-node-agent cannot send a token, so leave it unset when
+      # running the agent (see docs/containers.md).
+      POLICY_ENGINE_API_TOKEN:
     restart: unless-stopped
 
   policy-node-agent:
@@ -37,8 +45,12 @@ services:
     depends_on:
       - policy-engine
     volumes:
-      # Identity key, mTLS cert, CA cert, and config.toml all come from the host
-      - /etc/policy-node-agent:/etc/policy-node-agent:ro
+      # config.toml and bootstrap.bundle; writable so that the agent can delete
+      # the bundle once it has enrolled
+      - /etc/policy-node-agent:/etc/policy-node-agent
+      # Identity key, mTLS cert and CA cert. Without this the node gets a new
+      # identity, and has to enrol again, whenever the container is recreated
+      - /var/lib/policy-node-agent:/var/lib/policy-node-agent
     environment:
       RUST_LOG: "info"
     restart: unless-stopped
