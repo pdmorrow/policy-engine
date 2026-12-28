@@ -283,7 +283,7 @@ pub struct NonIpSenderOutput {
     pub mac: String,
     /// Ethertype numeric value
     pub ethertype: u16,
-    /// Human-readable ethertype name ("ARP", "LLDP", "Unknown", …)
+    /// Human-readable ethertype name ("ARP", "LLDP", "802.3 length", "Unknown", …)
     pub name: String,
     /// Packet count for this (MAC, ethertype) pair
     pub packets: u64,

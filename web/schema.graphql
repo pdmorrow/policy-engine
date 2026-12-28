@@ -628,7 +628,7 @@ type NonIpSenderOutput {
 	"""
 	ethertype: Int!
 	"""
-	Human-readable ethertype name ("ARP", "LLDP", "Unknown", …)
+	Human-readable ethertype name ("ARP", "LLDP", "802.3 length", "Unknown", …)
 	"""
 	name: String!
 	"""

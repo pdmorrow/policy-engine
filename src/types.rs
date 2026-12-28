@@ -625,6 +625,10 @@ pub mod ethertypes {
     pub const TRILL: u16 = 0x22F3;
     pub const DECNET: u16 = 0x6003;
 
+    /// Smallest real ethertype. Below this the field holds the length of an
+    /// IEEE 802.3 frame (STP, LLC/SNAP, ...) instead of a protocol number.
+    pub const MIN_ETHERTYPE: u16 = 0x0600;
+
     /// Convert ethertype to human-readable name
     pub fn name(ethertype: u16) -> &'static str {
         match ethertype {
@@ -670,6 +674,7 @@ pub mod ethertypes {
             ECTP => "Ethernet Config Testing",
             TRILL => "TRILL",
             DECNET => "DECnet",
+            0..MIN_ETHERTYPE => "802.3 length",
             _ => "Unknown",
         }
     }
@@ -2365,7 +2370,14 @@ mod tests {
         #[test]
         fn unknown_ethertype() {
             assert_eq!(ethertypes::name(0xFFFF), "Unknown");
-            assert_eq!(ethertypes::name(0x0000), "Unknown");
+            assert_eq!(ethertypes::name(ethertypes::MIN_ETHERTYPE), "Unknown");
+        }
+
+        #[test]
+        fn frame_length_is_not_an_ethertype() {
+            for length in [0, 6, 38, 1500, ethertypes::MIN_ETHERTYPE - 1] {
+                assert_eq!(ethertypes::name(length), "802.3 length");
+            }
         }
     }
 

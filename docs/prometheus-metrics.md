@@ -198,6 +198,9 @@ Labels: `interface` (e.g. `eth0`), `direction` (`ingress` | `egress`)
 Labels: `interface`, `direction`, `ethertype` (decimal integer string),
 `ethertype_name` (e.g. `IPv4`, `IPv6`, `ARP`)
 
+Values below 1536 are not ethertypes but the length of an IEEE 802.3 frame, such
+as spanning tree. They are named `802.3 length`, with one series per length.
+
 | Metric | Type | Description |
 |---|---|---|
 | `policy_engine_ethertype_packets_total` | counter | Packets seen for this ethertype |
