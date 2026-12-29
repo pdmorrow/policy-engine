@@ -310,15 +310,18 @@ policy-controller-client nodes list
 
 ---
 
-## BPF map persistence across container restarts
+## Enforcement across container restarts
 
-BPF maps are pinned to `/sys/fs/bpf/policy_engine/` on the host. Because this path is
-bind-mounted into the container, maps persist across container restarts and survive
-image upgrades. When `policy-engine` starts it detects existing pinned maps and reuses
-them, which means the BPF dataplane continues enforcing policy with zero gap during a
-container replacement.
+Rules and attachments are saved in `/var/lib/policy-engine`, which is bind-mounted from
+the host, so they survive container restarts and image upgrades.
 
-On clean node decommission, detach the BPF programs before stopping the container:
+By default the engine detaches its programs when the container stops, and traffic is not
+filtered until the new container is up. To keep rules enforced in between, set the stop
+behavior to `preserve-state`: the programs then stay attached, and the new container
+replaces them once it has loaded the saved rules. See
+[restart-behavior.md](restart-behavior.md).
+
+When decommissioning a node that uses `preserve-state`, detach the BPF programs before stopping the container:
 
 ```bash
 policy-client detach ingress --interface eth0

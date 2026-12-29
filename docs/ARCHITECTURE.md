@@ -134,13 +134,7 @@ How packets are matched against rules — the processing pipeline, the two-level
 
 ### BPF Map Lifecycle
 
-Maps are pinned to `/sys/fs/bpf/policy_engine/`. On daemon startup:
-
-1. Compute hash of embedded XDP+TC skeleton bytes.
-2. Compare against `/var/run/policy_engine/.bpf_version`.
-3. **Same hash:** Reuse pinned maps, auto-attach programs. State is already in the kernel — no restore needed.
-4. **Different hash (upgrade):** Detach our programs from tracked interfaces, clean pin directory, then call `restore_from_store()`.
-5. **After reboot:** BPF filesystem is tmpfs (maps gone). `restore_from_store()` re-attaches interfaces and re-applies rules from `state.json`.
+Maps are pinned to `/sys/fs/bpf/policy_engine/`. Every daemon start loads new programs with empty maps, fills them from `state.json` with `restore_from_store()`, and only then attaches them. Programs that a previous run left attached (`preserve-state`, or a crash) keep enforcing their rules until the new ones replace them. See [restart-behavior.md](restart-behavior.md).
 
 The daemon only ever detaches programs from interfaces it owns (tracked via metadata files in `/var/run/policy_engine/`), never disturbing other XDP tools.
 
@@ -159,7 +153,7 @@ Rule state is persisted to `/var/lib/policy-engine/state.json` using atomic writ
 - **`FileStateStore`**: Production. Maintains in-memory `Mutex<PersistedState>` and writes the full JSON file on every mutation.
 - **`InMemoryStateStore`**: Tests only. No I/O.
 
-`restore_from_store()` replays: attachments first (loads BPF programs, marks interfaces), then default actions, then rules. Per-entry errors are logged as warnings and skipped to avoid one bad rule blocking the rest.
+`restore_from_store()` replays default actions first, then rules, then attachments, so that programs are attached with their full policy. Per-entry errors are logged as warnings and skipped to avoid one bad rule blocking the rest.
 
 ---
 
