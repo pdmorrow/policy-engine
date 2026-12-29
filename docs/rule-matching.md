@@ -877,6 +877,8 @@ are mutually exclusive.
 
 Each rule has its own timer, so removals and window transitions happen when they
 are due. `addRules` treats these rules the same way as `addRule`.
+Adding a rule again under the ID of a managed rule in the same direction replaces
+it, including its TTL or schedule.
 
 ### TTL rules
 
