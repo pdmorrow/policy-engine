@@ -7,7 +7,7 @@ license = "GPL-2.0-or-later"
 
 [dependencies]
 policy-engine-dev = { path = "../client-lib" }
-clap = { version = "4.4", features = ["derive"] }
+clap = { version = "4.4", features = ["derive", "env"] }
 prettytable-rs = "0.10"
 anyhow = "1.0"
 log = "0.4"

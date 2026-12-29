@@ -10,12 +10,24 @@ controlled by a single environment variable.
 
 ## Enabling authentication
 
-Set `POLICY_ENGINE_API_TOKEN` before starting the daemon:
+Set `POLICY_ENGINE_API_TOKEN` in the daemon's environment. With the Debian packages, put
+it in a file that only root can read, and point the service at that file:
 
 ```bash
-export POLICY_ENGINE_API_TOKEN="$(openssl rand -hex 32)"
-systemctl restart policy-engine
+sudo install -d /etc/policy-engine
+echo "POLICY_ENGINE_API_TOKEN=$(openssl rand -hex 32)" \
+  | sudo install -m 600 /dev/stdin /etc/policy-engine/api-token.env
+
+# Leave out policy-node-agent if the node isn't managed by a controller
+for service in policy-engine policy-node-agent; do
+  printf '[Service]\nEnvironmentFile=/etc/policy-engine/api-token.env\n' \
+    | sudo install -D -m 644 /dev/stdin /etc/systemd/system/$service.service.d/api-token.conf
+done
+sudo systemctl daemon-reload
+sudo systemctl restart policy-engine policy-node-agent
 ```
+
+(`export` in a shell has no effect on a systemd service.)
 
 When the variable is set the daemon logs:
 
@@ -65,6 +77,19 @@ policy-client --token "$POLICY_ENGINE_API_TOKEN" status
 # or
 POLICY_ENGINE_API_TOKEN=... policy-client status
 ```
+
+Prefer the environment variable: other users on the machine can see command-line
+arguments.
+
+### policy-node-agent
+
+The agent reads the same `POLICY_ENGINE_API_TOKEN` variable and sends the token with
+every request to its local engine: GraphQL, `/metrics` and the WebSockets. It logs
+`Using an API token for the local policy-engine` at startup.
+
+If the agent's token is missing or wrong, the node still shows as online on the
+controller, but the engine rejects everything the agent asks for. The agent's log then
+shows `401 Unauthorized`.
 
 ### GraphQL Playground
 
@@ -119,13 +144,15 @@ protected by default.
 ## Token management
 
 The daemon does not manage token lifecycle — rotation is done by restarting the
-service with a new value of `POLICY_ENGINE_API_TOKEN`.  For secrets management
+service with a new value of `POLICY_ENGINE_API_TOKEN`. Restart `policy-node-agent`
+too, as it reads the token only at startup. For secrets management
 in production, the recommended approach is to store the token in a secrets
 manager (e.g. HashiCorp Vault, AWS Secrets Manager) and inject it into the
-systemd unit via a drop-in override:
+systemd units of both services via a drop-in override:
 
 ```ini
 # /etc/systemd/system/policy-engine.service.d/auth.conf
+# /etc/systemd/system/policy-node-agent.service.d/auth.conf
 [Service]
 EnvironmentFile=/run/secrets/policy-engine
 ```

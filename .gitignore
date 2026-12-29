@@ -15,3 +15,6 @@ __pycache__/
 .venv/
 pytest.log
 pytest-logs/
+
+# Holds POLICY_ENGINE_API_TOKEN (see docs/containers.md)
+/docker/.env

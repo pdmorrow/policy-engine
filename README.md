@@ -252,7 +252,8 @@ See [docs/tls.md](docs/tls.md) for certificate generation and full reference.
 
 By default the API is unauthenticated (suitable for `127.0.0.1` deployments).
 Set `POLICY_ENGINE_API_TOKEN` to enable Bearer token auth on all endpoints
-including `/metrics`.
+including `/metrics`. On nodes managed by a controller, `policy-node-agent` needs
+the same variable.
 
 See [docs/authentication.md](docs/authentication.md) for details.
 

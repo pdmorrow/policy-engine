@@ -15,6 +15,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::local_engine::LocalEngine;
 use policy_controller_proto::controller::{
     agent_message::Payload as AgentPayload, AgentMessage, SuricataAlertBatch,
 };
@@ -30,13 +31,12 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 /// alerts, and forwards them to the controller via the agent gRPC stream.
 ///
 /// Reconnects automatically on disconnect or error. Exits when `tx` closes.
-pub async fn run(base_url: String, node_id: String, tx: mpsc::Sender<AgentMessage>) {
-    let ws_url = make_ws_url(&base_url);
+pub async fn run(engine: LocalEngine, node_id: String, tx: mpsc::Sender<AgentMessage>) {
     loop {
         if tx.is_closed() {
             break;
         }
-        match run_once(&ws_url, &node_id, &tx).await {
+        match run_once(&engine, &node_id, &tx).await {
             Ok(()) => log::debug!("AlertForwarder: WebSocket closed cleanly, reconnecting"),
             Err(e) => log::warn!("AlertForwarder: WebSocket error: {:#}, reconnecting", e),
         }
@@ -48,11 +48,11 @@ pub async fn run(base_url: String, node_id: String, tx: mpsc::Sender<AgentMessag
 }
 
 async fn run_once(
-    ws_url: &str,
+    engine: &LocalEngine,
     node_id: &str,
     tx: &mpsc::Sender<AgentMessage>,
 ) -> anyhow::Result<()> {
-    let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url).await?;
+    let ws_stream = engine.connect_ws("/ws/alerts").await?;
     let (_, mut read) = ws_stream.split();
 
     let mut batch: Vec<Vec<u8>> = Vec::new();
@@ -117,33 +117,9 @@ fn current_ns() -> u64 {
         .as_nanos() as u64
 }
 
-/// Convert an HTTP base URL to a WebSocket URL for the alerts endpoint.
-pub fn make_ws_url(base_url: &str) -> String {
-    let base = base_url.trim_end_matches('/');
-    if let Some(rest) = base.strip_prefix("https://") {
-        format!("wss://{}/ws/alerts", rest)
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        format!("ws://{}/ws/alerts", rest)
-    } else {
-        format!("ws://{}/ws/alerts", base)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_make_ws_url() {
-        assert_eq!(
-            make_ws_url("http://localhost:8080"),
-            "ws://localhost:8080/ws/alerts"
-        );
-        assert_eq!(
-            make_ws_url("https://localhost:8080/"),
-            "wss://localhost:8080/ws/alerts"
-        );
-    }
 
     #[tokio::test]
     async fn test_run_exits_when_tx_closed() {
@@ -151,7 +127,11 @@ mod tests {
         drop(rx);
         tokio::time::timeout(
             Duration::from_secs(1),
-            run("http://127.0.0.1:0".to_string(), "node-1".to_string(), tx),
+            run(
+                LocalEngine::new("http://127.0.0.1:0", None).unwrap(),
+                "node-1".to_string(),
+                tx,
+            ),
         )
         .await
         .unwrap();

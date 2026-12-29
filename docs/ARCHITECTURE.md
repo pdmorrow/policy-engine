@@ -483,7 +483,7 @@ Schema lives in `fleet/controller/migrations/0001_initial.sql`. Key tables:
 | Agent → controller enrollment | CSR signed by node keypair | TLS (agent trusts controller CA) |
 | Agent → controller management | mTLS client cert (issued by controller CA) | mTLS |
 | Operator → controller API | _(token auth planned)_ | TLS (same CA) |
-| Agent → local policy-engine | None (localhost only) | None |
+| Agent → local policy-engine | Same bearer token, if the engine requires one | None by default (localhost) |
 
 ---
 

@@ -52,6 +52,8 @@
 # The agent applies configuration received from the controller by calling
 # this endpoint on the local machine.
 # Default: http://127.0.0.1:8080/graphql
+# If the server requires an API token, set POLICY_ENGINE_API_TOKEN in this
+# service's environment to the same value as in policy-engine's.
 #
 # local_server_url = "http://127.0.0.1:8080/graphql"
 

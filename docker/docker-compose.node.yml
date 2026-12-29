@@ -28,8 +28,7 @@ services:
     environment:
       RUST_LOG: "info"
       # Passed through only if set in the shell or a .env file; do not hardcode
-      # it here. policy-node-agent cannot send a token, so leave it unset when
-      # running the agent (see docs/containers.md).
+      # it here. policy-node-agent below is given the same token.
       POLICY_ENGINE_API_TOKEN:
     restart: unless-stopped
 
@@ -53,4 +52,6 @@ services:
       - /var/lib/policy-node-agent:/var/lib/policy-node-agent
     environment:
       RUST_LOG: "info"
+      # Must match the engine's token
+      POLICY_ENGINE_API_TOKEN:
     restart: unless-stopped

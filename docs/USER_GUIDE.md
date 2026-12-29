@@ -86,12 +86,10 @@ port = 8080
 # web_root = "/usr/share/policy-engine-web"
 ```
 
-To restrict API access with a bearer token:
-
-```bash
-echo "export POLICY_ENGINE_API_TOKEN=mysecrettoken" | sudo tee /etc/policy-engine/env
-sudo systemctl restart policy-engine
-```
+To restrict API access with a bearer token, set `POLICY_ENGINE_API_TOKEN` for the
+`policy-engine` service, and for `policy-node-agent` if the node is managed by a
+controller. [authentication.md](authentication.md#enabling-authentication) has the
+commands.
 
 Pass the token in client commands:
 

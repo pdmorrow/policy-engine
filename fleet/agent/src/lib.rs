@@ -8,6 +8,7 @@ pub mod controller_client;
 pub mod enrollment;
 pub mod event_forwarder;
 pub mod identity;
+pub mod local_engine;
 pub mod metrics;
 pub mod metrics_forwarder;
 pub mod network_info;

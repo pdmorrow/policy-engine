@@ -27,7 +27,7 @@ use crate::{
     change_detector::ChangeDetector,
     config_applier::{ConfigApplier, InverseOp},
     identity::NodeIdentity,
-    metrics_forwarder::base_url_from_graphql,
+    local_engine::LocalEngine,
     network_info::{InterfaceInfo, NetworkInfo},
     pending_change::watchdog_deadline_ms,
     pending_change::PendingChangeRegistry,
@@ -214,15 +214,15 @@ fn interfaces_to_proto(interfaces: &[InterfaceInfo], blocklist: &[String]) -> Ve
 /// * `identity` — node identity, used to populate `AgentHello`
 /// * `agent_version` — semver string, e.g. `"0.1.0"`
 /// * `applier` — optional config applier; if `None` ConfigPush is acknowledged without applying
-/// * `local_server_graphql_url` — if `Some`, spawn metrics + event forwarders against the
-///   local policy-engine server derived from this GraphQL URL
+/// * `local_engine` — if `Some`, spawn metrics + event forwarders against this
+///   local policy-engine server
 #[allow(clippy::too_many_arguments)]
 pub async fn run_stream_loop(
     stream: impl AgentStreamHandle,
     identity: &dyn NodeIdentity,
     agent_version: &str,
     applier: Option<Arc<ConfigApplier>>,
-    local_server_graphql_url: Option<String>,
+    local_engine: Option<LocalEngine>,
     net_info: Option<&dyn NetworkInfo>,
     sys_info: Option<&dyn SystemInfo>,
     interface_blocklist: &[String],
@@ -277,7 +277,7 @@ pub async fn run_stream_loop(
         .unwrap_or_default();
     // Probed per connection (not cached across reconnects) so an engine that
     // was down or upgraded since the last stream still advertises correctly.
-    let (features, sources) = probe_capabilities(local_server_graphql_url.as_deref()).await;
+    let (features, sources) = probe_capabilities(local_engine.as_ref()).await;
     // Kept for post-hello decisions (e.g. whether to spawn the alert forwarder).
     let suricata_capable = features.iter().any(|f| f == "suricata");
     let hello = AgentMessage {
@@ -311,8 +311,8 @@ pub async fn run_stream_loop(
 
     // Send an initial StateSnapshot so the controller's view of attachments
     // and rules is accurate from the moment the stream opens.
-    if let Some(ref graphql_url) = local_server_graphql_url {
-        let snapshot = fetch_state_snapshot(graphql_url).await;
+    if let Some(ref engine) = local_engine {
+        let snapshot = fetch_state_snapshot(engine).await;
         // Seed the change-detector baseline before sending so a poll that
         // races the send doesn't classify the initial state as a "local change".
         if let Some(ref det) = change_detector {
@@ -364,13 +364,11 @@ pub async fn run_stream_loop(
         }
     });
 
-    if let Some(ref graphql_url) = local_server_graphql_url {
-        let base = base_url_from_graphql(graphql_url);
-
+    if let Some(ref engine) = local_engine {
         let metrics_tx = outbound_tx.clone();
         let trigger = Arc::clone(&metrics_trigger);
         _connection_tasks.push(AbortOnDrop(tokio::spawn(crate::metrics_forwarder::run(
-            base.clone(),
+            engine.clone(),
             Arc::clone(&metrics_interval),
             trigger,
             metrics_tx,
@@ -378,7 +376,7 @@ pub async fn run_stream_loop(
 
         let events_tx = outbound_tx.clone();
         _connection_tasks.push(AbortOnDrop(tokio::spawn(crate::event_forwarder::run(
-            base.clone(),
+            engine.clone(),
             node_id.clone(),
             events_tx,
         ))));
@@ -390,18 +388,18 @@ pub async fn run_stream_loop(
         if suricata_capable {
             let alerts_tx = outbound_tx.clone();
             _connection_tasks.push(AbortOnDrop(tokio::spawn(
-                crate::suricata_alert_forwarder::run(base.clone(), node_id.clone(), alerts_tx),
+                crate::suricata_alert_forwarder::run(engine.clone(), node_id.clone(), alerts_tx),
             )));
         }
 
         let lifecycle_tx = outbound_tx.clone();
         _connection_tasks.push(AbortOnDrop(tokio::spawn(
-            crate::rule_lifecycle_forwarder::run(base, node_id, lifecycle_tx),
+            crate::rule_lifecycle_forwarder::run(engine.clone(), node_id, lifecycle_tx),
         )));
 
         if let Some(ref det) = change_detector {
             let det = Arc::clone(det);
-            let url = graphql_url.clone();
+            let engine = engine.clone();
             let tx = outbound_tx.clone();
             let lock = Arc::clone(&apply_lock);
             _connection_tasks.push(AbortOnDrop(tokio::spawn(async move {
@@ -409,7 +407,7 @@ pub async fn run_stream_loop(
                 ticker.tick().await; // consume the immediate first tick
                 loop {
                     ticker.tick().await;
-                    if let Err(e) = change_detector_tick(det.as_ref(), &url, &tx, &lock).await {
+                    if let Err(e) = change_detector_tick(det.as_ref(), &engine, &tx, &lock).await {
                         log::warn!("Change detector tick failed: {:#}", e);
                     }
                 }
@@ -423,7 +421,7 @@ pub async fn run_stream_loop(
     let result = run_event_loop(
         &mut reader,
         applier.as_ref(),
-        local_server_graphql_url.as_deref(),
+        local_engine.as_ref(),
         &pending,
         &outbound_tx,
         &mut heartbeat_interval,
@@ -464,7 +462,7 @@ pub async fn run_stream_loop(
 async fn run_event_loop<R: AgentStreamRx>(
     reader: &mut R,
     applier: Option<&Arc<ConfigApplier>>,
-    local_graphql_url: Option<&str>,
+    local_engine: Option<&LocalEngine>,
     pending: &Arc<PendingChangeRegistry>,
     outbound_tx: &mpsc::Sender<AgentMessage>,
     heartbeat_interval: &mut tokio::time::Interval,
@@ -505,7 +503,7 @@ async fn run_event_loop<R: AgentStreamRx>(
                         handle_controller_message(
                             ctrl_msg,
                             applier,
-                            local_graphql_url,
+                            local_engine,
                             pending,
                             outbound_tx,
                             metrics_trigger,
@@ -525,7 +523,7 @@ async fn run_event_loop<R: AgentStreamRx>(
 async fn handle_controller_message(
     msg: ControllerMessage,
     applier: Option<&Arc<ConfigApplier>>,
-    local_graphql_url: Option<&str>,
+    local_engine: Option<&LocalEngine>,
     pending: &Arc<PendingChangeRegistry>,
     outbound_tx: &mpsc::Sender<AgentMessage>,
     metrics_trigger: &Arc<Notify>,
@@ -565,7 +563,7 @@ async fn handle_controller_message(
                             // Sync the change-detector baseline to post-apply state
                             // so the next poll doesn't echo this controller-pushed
                             // delta back as a "local change".
-                            refresh_baseline(change_detector, local_graphql_url).await;
+                            refresh_baseline(change_detector, local_engine).await;
                             pending.register(
                                 generation_id.clone(),
                                 inverse_ops,
@@ -611,7 +609,7 @@ async fn handle_controller_message(
                     let applier_clone = Arc::clone(a);
                     let tx = outbound_tx.clone();
                     let detector_clone = change_detector.cloned();
-                    let url_clone = local_graphql_url.map(|u| u.to_string());
+                    let engine_clone = local_engine.cloned();
                     let lock = Arc::clone(apply_lock);
                     tokio::spawn(async move {
                         let (ok, err) = {
@@ -622,7 +620,7 @@ async fn handle_controller_message(
                             let _apply_guard = lock.lock().await;
                             let (ok, err) = applier_clone.apply(&push).await;
                             if ok {
-                                refresh_baseline(detector_clone.as_ref(), url_clone.as_deref())
+                                refresh_baseline(detector_clone.as_ref(), engine_clone.as_ref())
                                     .await;
                             }
                             (ok, err)
@@ -699,8 +697,8 @@ async fn handle_controller_message(
         }
         Some(CtrlPayload::StateQuery(_)) => {
             log::info!("Received StateQuery — collecting current state snapshot");
-            let snapshot = match local_graphql_url {
-                Some(url) => fetch_state_snapshot(url).await,
+            let snapshot = match local_engine {
+                Some(engine) => fetch_state_snapshot(engine).await,
                 None => {
                     log::debug!("No local server URL configured — sending empty StateSnapshot");
                     StateSnapshot::default()
@@ -754,7 +752,7 @@ async fn handle_controller_message(
                 let a = Arc::clone(a);
                 let pending = Arc::clone(pending);
                 let tx = outbound_tx.clone();
-                let url_for_snapshot = local_graphql_url.map(|u| u.to_string());
+                let engine_for_snapshot = local_engine.cloned();
                 let direction = direction_str.to_string();
                 let mode = mode_str.to_string();
                 let iface = interface_name.clone();
@@ -819,8 +817,8 @@ async fn handle_controller_message(
 
                     // Snapshot after attach so the controller sees updated
                     // attachment state.
-                    if let Some(url) = url_for_snapshot {
-                        let snapshot = fetch_state_snapshot(&url).await;
+                    if let Some(engine) = engine_for_snapshot {
+                        let snapshot = fetch_state_snapshot(&engine).await;
                         let _ = tx
                             .send(AgentMessage {
                                 payload: Some(AgentPayload::State(snapshot)),
@@ -911,8 +909,8 @@ async fn handle_controller_message(
                         .await
                         .context("Failed to send ConfigConfirm for set_fib")?;
                 } else if apply_res.is_ok() {
-                    if let Some(url) = local_graphql_url {
-                        spawn_push_state_snapshot(url.to_string(), outbound_tx.clone());
+                    if let Some(engine) = local_engine {
+                        spawn_push_state_snapshot(engine.clone(), outbound_tx.clone());
                     }
                 }
             } else {
@@ -1004,8 +1002,8 @@ async fn handle_controller_message(
                 } else if apply_res.is_ok() {
                     // Legacy (non-gated) push has no confirm handshake, so report
                     // the new state to the controller via a fresh snapshot.
-                    if let Some(url) = local_graphql_url {
-                        spawn_push_state_snapshot(url.to_string(), outbound_tx.clone());
+                    if let Some(engine) = local_engine {
+                        spawn_push_state_snapshot(engine.clone(), outbound_tx.clone());
                     }
                 }
             } else {
@@ -1105,8 +1103,8 @@ async fn handle_controller_message(
                         .await
                         .context("Failed to send ConfigConfirm for detach")?;
                 } else if apply_res.is_ok() {
-                    if let Some(url) = local_graphql_url {
-                        spawn_push_state_snapshot(url.to_string(), outbound_tx.clone());
+                    if let Some(engine) = local_engine {
+                        spawn_push_state_snapshot(engine.clone(), outbound_tx.clone());
                     }
                 }
             } else {
@@ -1152,15 +1150,11 @@ async fn handle_controller_message(
             // Fire-and-forget: stats live only in the engine's BPF maps, so there
             // is nothing to confirm or roll back. We log the outcome; the operator
             // observes the result by re-querying stats from the controller.
-            if let Some(url) = local_graphql_url {
-                let url = url.to_string();
+            if let Some(engine) = local_engine {
+                let engine = engine.clone();
                 let req = req.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
-                    use policy_engine_dev::{ClientConfig, PolicyClient};
-                    let client = PolicyClient::with_config(ClientConfig {
-                        server_url: url,
-                        ..Default::default()
-                    });
+                    let client = engine.graphql_client();
                     apply_clear_stats(&client, scope, &req)
                 })
                 .await
@@ -1185,8 +1179,8 @@ async fn handle_controller_message(
             // always reply (even on failure) so the controller's waiter resolves
             // promptly rather than timing out.
             let started = std::time::Instant::now();
-            let snapshot = match local_graphql_url {
-                Some(url) => fetch_flow_verdicts(url, &query).await,
+            let snapshot = match local_engine {
+                Some(engine) => fetch_flow_verdicts(engine, &query).await,
                 None => FlowVerdictSnapshot {
                     request_id: query.request_id.clone(),
                     direction: query.direction.clone(),
@@ -1274,8 +1268,8 @@ async fn handle_controller_message(
                         .await
                         .context("Failed to send ConfigConfirm for set_inspect_mode")?;
                 } else if apply_res.is_ok() {
-                    if let Some(url) = local_graphql_url {
-                        spawn_push_state_snapshot(url.to_string(), outbound_tx.clone());
+                    if let Some(engine) = local_engine {
+                        spawn_push_state_snapshot(engine.clone(), outbound_tx.clone());
                     }
                 }
             } else {
@@ -1361,8 +1355,8 @@ async fn handle_controller_message(
                         .await
                         .context("Failed to send ConfigConfirm for set_inspect_interface")?;
                 } else if apply_res.is_ok() {
-                    if let Some(url) = local_graphql_url {
-                        spawn_push_state_snapshot(url.to_string(), outbound_tx.clone());
+                    if let Some(engine) = local_engine {
+                        spawn_push_state_snapshot(engine.clone(), outbound_tx.clone());
                     }
                 }
             } else {
@@ -1429,8 +1423,8 @@ async fn handle_controller_message(
                         .await
                         .context("Failed to send ConfigConfirm for suricata_ruleset_push")?;
                 } else if apply_res.is_ok() {
-                    if let Some(url) = local_graphql_url {
-                        spawn_push_state_snapshot(url.to_string(), outbound_tx.clone());
+                    if let Some(engine) = local_engine {
+                        spawn_push_state_snapshot(engine.clone(), outbound_tx.clone());
                     }
                 }
             } else {
@@ -1461,15 +1455,15 @@ async fn handle_controller_message(
 /// failures are encoded in the snapshot's `ok`/`error` fields so the controller
 /// always gets a correlated response.
 async fn fetch_flow_verdicts(
-    graphql_url: &str,
+    engine: &LocalEngine,
     query: &policy_controller_proto::controller::FlowVerdictQuery,
 ) -> FlowVerdictSnapshot {
-    use policy_engine_dev::{ClientConfig, GqlDirection, PolicyClient};
+    use policy_engine_dev::GqlDirection;
 
     let request_id = query.request_id.clone();
     let direction = query.direction.clone();
     let limit = query.limit;
-    let url = graphql_url.to_string();
+    let engine = engine.clone();
 
     let dir: GqlDirection = match direction.to_lowercase().parse() {
         Ok(d) => d,
@@ -1487,10 +1481,7 @@ async fn fetch_flow_verdicts(
     let limit_opt = if limit == 0 { None } else { Some(limit as i32) };
 
     let result = tokio::task::spawn_blocking(move || {
-        let client = PolicyClient::with_config(ClientConfig {
-            server_url: url,
-            ..Default::default()
-        });
+        let client = engine.graphql_client();
         client.flow_verdict_list(dir, limit_opt)
     })
     .await;
@@ -1645,9 +1636,9 @@ impl Drop for AbortOnDrop {
 
 /// Spawn a background task to fetch and forward a fresh StateSnapshot via
 /// `outbound_tx`. Non-blocking: the caller's message loop continues immediately.
-fn spawn_push_state_snapshot(graphql_url: String, outbound_tx: mpsc::Sender<AgentMessage>) {
+fn spawn_push_state_snapshot(engine: LocalEngine, outbound_tx: mpsc::Sender<AgentMessage>) {
     tokio::spawn(async move {
-        let snapshot = fetch_state_snapshot(&graphql_url).await;
+        let snapshot = fetch_state_snapshot(&engine).await;
         let _ = outbound_tx
             .send(AgentMessage {
                 payload: Some(AgentPayload::State(snapshot)),
@@ -1661,10 +1652,10 @@ fn spawn_push_state_snapshot(graphql_url: String, outbound_tx: mpsc::Sender<Agen
 /// arg is `None`.
 async fn refresh_baseline(
     change_detector: Option<&Arc<dyn ChangeDetector>>,
-    graphql_url: Option<&str>,
+    engine: Option<&LocalEngine>,
 ) {
-    if let (Some(det), Some(url)) = (change_detector, graphql_url) {
-        let snapshot = fetch_state_snapshot(url).await;
+    if let (Some(det), Some(engine)) = (change_detector, engine) {
+        let snapshot = fetch_state_snapshot(engine).await;
         det.update_baseline(&snapshot);
     }
 }
@@ -1675,7 +1666,7 @@ async fn refresh_baseline(
 /// baseline is still refreshed so per-rule param drift gets re-synced.
 async fn change_detector_tick(
     detector: &dyn ChangeDetector,
-    graphql_url: &str,
+    engine: &LocalEngine,
     outbound_tx: &mpsc::Sender<AgentMessage>,
     apply_lock: &ApplyLock,
 ) -> Result<bool> {
@@ -1695,7 +1686,7 @@ async fn change_detector_tick(
     // than being swallowed into an empty snapshot. A transiently-unreachable
     // engine must never be mistaken for "no rules" — that would diff as "every
     // rule deleted" and make the controller wipe the node's entire config.
-    let snapshot = do_fetch_state_snapshot(graphql_url).await?;
+    let snapshot = do_fetch_state_snapshot(engine).await?;
     process_snapshot(detector, snapshot, outbound_tx).await
 }
 
@@ -1765,9 +1756,9 @@ const CAPABILITY_PROBE_RETRY_DELAY: std::time::Duration = std::time::Duration::f
 /// attempts — a temporarily down engine must not be mistaken for one built
 /// without a feature, and the probe reruns on every reconnect so the
 /// advertisement heals itself.
-async fn probe_capabilities(graphql_url: Option<&str>) -> (Vec<String>, Vec<String>) {
+async fn probe_capabilities(engine: Option<&LocalEngine>) -> (Vec<String>, Vec<String>) {
     probe_capabilities_with_retry(
-        graphql_url,
+        engine,
         CAPABILITY_PROBE_ATTEMPTS,
         CAPABILITY_PROBE_RETRY_DELAY,
     )
@@ -1775,24 +1766,20 @@ async fn probe_capabilities(graphql_url: Option<&str>) -> (Vec<String>, Vec<Stri
 }
 
 async fn probe_capabilities_with_retry(
-    graphql_url: Option<&str>,
+    engine: Option<&LocalEngine>,
     attempts: u32,
     retry_delay: std::time::Duration,
 ) -> (Vec<String>, Vec<String>) {
     let mut features = Vec::new();
     let mut sources = vec!["policy_events".to_string()];
-    let Some(url) = graphql_url else {
+    let Some(engine) = engine else {
         return (features, sources);
     };
 
     for attempt in 1..=attempts {
-        let url = url.to_string();
+        let engine = engine.clone();
         let probed = tokio::task::spawn_blocking(move || {
-            use policy_engine_dev::{ClientConfig, PolicyClient};
-            let client = PolicyClient::with_config(ClientConfig {
-                server_url: url,
-                ..Default::default()
-            });
+            let client = engine.graphql_client();
             client.server_features()
         })
         .await;
@@ -1824,8 +1811,8 @@ async fn probe_capabilities_with_retry(
     (features, sources)
 }
 
-async fn fetch_state_snapshot(graphql_url: &str) -> StateSnapshot {
-    match do_fetch_state_snapshot(graphql_url).await {
+async fn fetch_state_snapshot(engine: &LocalEngine) -> StateSnapshot {
+    match do_fetch_state_snapshot(engine).await {
         Ok(s) => s,
         Err(e) => {
             log::warn!(
@@ -1837,10 +1824,10 @@ async fn fetch_state_snapshot(graphql_url: &str) -> StateSnapshot {
     }
 }
 
-async fn do_fetch_state_snapshot(graphql_url: &str) -> Result<StateSnapshot> {
-    use policy_engine_dev::{ClientConfig, GqlDirection, PolicyClient};
+async fn do_fetch_state_snapshot(engine: &LocalEngine) -> Result<StateSnapshot> {
+    use policy_engine_dev::GqlDirection;
 
-    let url = graphql_url.to_string();
+    let engine = engine.clone();
     let (
         ingress_rules,
         egress_rules,
@@ -1850,10 +1837,7 @@ async fn do_fetch_state_snapshot(graphql_url: &str) -> Result<StateSnapshot> {
         stop_behavior,
         inspect_status,
     ) = tokio::task::spawn_blocking(move || {
-        let client = PolicyClient::with_config(ClientConfig {
-            server_url: url,
-            ..Default::default()
-        });
+        let client = engine.graphql_client();
         let ingress = client.list_rules(GqlDirection::Ingress)?;
         let egress = client.list_rules(GqlDirection::Egress)?;
         let ifaces = client.list_interfaces()?;
@@ -2000,6 +1984,10 @@ mod tests {
     use policy_controller_proto::controller::{DeltaConfigPush, StateQuery};
     use std::{collections::VecDeque, sync::Arc};
     use tokio::sync::Mutex;
+
+    fn engine_at(graphql_url: &str) -> LocalEngine {
+        LocalEngine::new(graphql_url, None).unwrap()
+    }
 
     #[test]
     fn apply_clear_stats_rejects_invalid_direction() {
@@ -2581,7 +2569,7 @@ mod tests {
 
         // Empty URL → fetch_state_snapshot returns default. We only care that
         // update_baseline is invoked.
-        refresh_baseline(Some(&detector), Some("")).await;
+        refresh_baseline(Some(&detector), Some(&engine_at(""))).await;
     }
 
     #[tokio::test]
@@ -2611,7 +2599,7 @@ mod tests {
         let lock = Arc::clone(&apply_lock);
         let handle = tokio::spawn(async move {
             // Empty URL → the fallible fetch errors immediately (no network).
-            change_detector_tick(&detector, "", &tx, &lock).await
+            change_detector_tick(&detector, &engine_at(""), &tx, &lock).await
         });
 
         // While the lock is held the tick cannot complete.
@@ -2632,7 +2620,7 @@ mod tests {
 
     /// Serve exactly one canned GraphQL HTTP response on an ephemeral port.
     /// Reads until the request headers are complete, then replies and closes.
-    fn one_shot_graphql_server(body: &'static str) -> String {
+    fn one_shot_graphql_server(body: &'static str) -> LocalEngine {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2655,7 +2643,7 @@ mod tests {
                 let _ = stream.write_all(response.as_bytes());
             }
         });
-        format!("http://{addr}/graphql")
+        engine_at(&format!("http://{addr}/graphql"))
     }
 
     #[tokio::test]
@@ -2670,7 +2658,7 @@ mod tests {
         // Nothing listens on port 1; the probe must exhaust its retries and
         // degrade to baseline capabilities rather than fail connection setup.
         let (features, sources) = probe_capabilities_with_retry(
-            Some("http://127.0.0.1:1/graphql"),
+            Some(&engine_at("http://127.0.0.1:1/graphql")),
             2,
             std::time::Duration::from_millis(10),
         )
@@ -2682,7 +2670,7 @@ mod tests {
     /// Refuse the first connection (accept + immediate close, no response),
     /// then serve one canned GraphQL response — the engine winning its
     /// GraphQL bind race between two probe attempts.
-    fn flaky_then_graphql_server(body: &'static str) -> String {
+    fn flaky_then_graphql_server(body: &'static str) -> LocalEngine {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2708,14 +2696,14 @@ mod tests {
                 let _ = stream.write_all(response.as_bytes());
             }
         });
-        format!("http://{addr}/graphql")
+        engine_at(&format!("http://{addr}/graphql"))
     }
 
     #[tokio::test]
     async fn probe_capabilities_retries_until_engine_is_reachable() {
-        let url = flaky_then_graphql_server(r#"{"data":{"serverFeatures":{"suricata":true}}}"#);
+        let engine = flaky_then_graphql_server(r#"{"data":{"serverFeatures":{"suricata":true}}}"#);
         let (features, sources) =
-            probe_capabilities_with_retry(Some(&url), 3, std::time::Duration::from_millis(10))
+            probe_capabilities_with_retry(Some(&engine), 3, std::time::Duration::from_millis(10))
                 .await;
         assert_eq!(features, vec!["suricata".to_string()]);
         assert_eq!(
@@ -2726,8 +2714,8 @@ mod tests {
 
     #[tokio::test]
     async fn probe_capabilities_suricata_engine_advertises_feature_and_source() {
-        let url = one_shot_graphql_server(r#"{"data":{"serverFeatures":{"suricata":true}}}"#);
-        let (features, sources) = probe_capabilities(Some(&url)).await;
+        let engine = one_shot_graphql_server(r#"{"data":{"serverFeatures":{"suricata":true}}}"#);
+        let (features, sources) = probe_capabilities(Some(&engine)).await;
         assert_eq!(features, vec!["suricata".to_string()]);
         assert_eq!(
             sources,
@@ -2737,8 +2725,8 @@ mod tests {
 
     #[tokio::test]
     async fn probe_capabilities_plain_engine_advertises_baseline() {
-        let url = one_shot_graphql_server(r#"{"data":{"serverFeatures":{"suricata":false}}}"#);
-        let (features, sources) = probe_capabilities(Some(&url)).await;
+        let engine = one_shot_graphql_server(r#"{"data":{"serverFeatures":{"suricata":false}}}"#);
+        let (features, sources) = probe_capabilities(Some(&engine)).await;
         assert!(features.is_empty());
         assert_eq!(sources, vec!["policy_events".to_string()]);
     }

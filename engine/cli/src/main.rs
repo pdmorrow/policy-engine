@@ -31,6 +31,16 @@ struct Cli {
     )]
     server: String,
 
+    /// API token, if the server requires one. Prefer the environment variable:
+    /// other users can see command-line arguments
+    #[arg(
+        long,
+        global = true,
+        env = "POLICY_ENGINE_API_TOKEN",
+        hide_env_values = true
+    )]
+    token: Option<String>,
+
     /// Enable verbose output
     #[arg(short, long, global = true)]
     verbose: bool,
@@ -566,6 +576,7 @@ fn main() -> Result<()> {
     // Create client
     let config = ClientConfig {
         server_url: cli.server,
+        api_token: cli.token,
         tls_ca_cert: cli.tls_ca_cert,
         danger_accept_invalid_certs: cli.tls_insecure,
     };

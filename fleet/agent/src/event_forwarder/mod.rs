@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::local_engine::LocalEngine;
 use policy_controller_proto::controller::{
     agent_message::Payload as AgentPayload, AgentMessage, EventBatch,
 };
@@ -22,13 +23,12 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 ///
 /// Reconnects automatically on disconnect or error.
 /// Exits when `tx` is closed.
-pub async fn run(base_url: String, node_id: String, tx: mpsc::Sender<AgentMessage>) {
-    let ws_url = make_ws_url(&base_url);
+pub async fn run(engine: LocalEngine, node_id: String, tx: mpsc::Sender<AgentMessage>) {
     loop {
         if tx.is_closed() {
             break;
         }
-        match run_once(&ws_url, &node_id, &tx).await {
+        match run_once(&engine, &node_id, &tx).await {
             Ok(()) => log::debug!("EventForwarder: WebSocket closed cleanly, reconnecting"),
             Err(e) => log::warn!("EventForwarder: WebSocket error: {:#}, reconnecting", e),
         }
@@ -40,11 +40,11 @@ pub async fn run(base_url: String, node_id: String, tx: mpsc::Sender<AgentMessag
 }
 
 async fn run_once(
-    ws_url: &str,
+    engine: &LocalEngine,
     node_id: &str,
     tx: &mpsc::Sender<AgentMessage>,
 ) -> anyhow::Result<()> {
-    let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url).await?;
+    let ws_stream = engine.connect_ws("/ws/events").await?;
     let (_, mut read) = ws_stream.split();
 
     let mut batch: Vec<Vec<u8>> = Vec::new();
@@ -109,45 +109,9 @@ fn current_ns() -> u64 {
         .as_nanos() as u64
 }
 
-/// Convert an HTTP base URL to a WebSocket URL for the events endpoint.
-pub fn make_ws_url(base_url: &str) -> String {
-    let base = base_url.trim_end_matches('/');
-    if let Some(rest) = base.strip_prefix("https://") {
-        format!("wss://{}/ws/events", rest)
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        format!("ws://{}/ws/events", rest)
-    } else {
-        format!("ws://{}/ws/events", base)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_make_ws_url_http() {
-        assert_eq!(
-            make_ws_url("http://localhost:8080"),
-            "ws://localhost:8080/ws/events"
-        );
-    }
-
-    #[test]
-    fn test_make_ws_url_https() {
-        assert_eq!(
-            make_ws_url("https://localhost:8080"),
-            "wss://localhost:8080/ws/events"
-        );
-    }
-
-    #[test]
-    fn test_make_ws_url_trailing_slash() {
-        assert_eq!(
-            make_ws_url("http://localhost:8080/"),
-            "ws://localhost:8080/ws/events"
-        );
-    }
 
     #[tokio::test]
     async fn test_run_exits_when_tx_closed() {
@@ -159,7 +123,7 @@ mod tests {
         tokio::time::timeout(
             Duration::from_secs(1),
             run(
-                "http://127.0.0.1:0".to_string(), // unreachable
+                LocalEngine::new("http://127.0.0.1:0", None).unwrap(), // unreachable
                 "node-1".to_string(),
                 tx,
             ),
