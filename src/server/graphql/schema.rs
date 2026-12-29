@@ -727,7 +727,8 @@ impl QueryRoot {
                 let verdict_bytes = verdict.bytes;
 
                 let protocol = crate::types::Protocol::from(key.protocol).to_string();
-                let action = crate::types::PolicyAction::from(verdict_action).to_string();
+                let action =
+                    crate::types::PolicyAction::from(u32::from(verdict_action)).to_string();
                 let expired = verdict_expires_ns > 0 && now_ns >= verdict_expires_ns;
 
                 FlowVerdictOutput {
@@ -3132,7 +3133,8 @@ mod tests {
             key.saddr[..4].copy_from_slice(&[10, 0, 0, 1]);
             key.daddr[..4].copy_from_slice(&[10, 0, 0, 2]);
             let verdict = FlowVerdict {
-                action: PolicyAction::Drop as u32,
+                action: PolicyAction::Drop as u16,
+                flags: 0,
                 expires_ns,
                 ..Default::default()
             };

@@ -72,8 +72,7 @@ def wait_for_verdict_evicted(
     """Poll until the entry for ``src_port`` is gone (evicted). Returns True if so.
 
     SNI/QUIC verdicts carry the 10-minute SNI_VERDICT_TTL_NS / QUIC_VERDICT_TTL_NS
-    (deliberately long: the verdict is keyed by the 5-tuple but decided by the SNI
-    hostname, so a reused 5-tuple must time out rather than mis-apply). The evictor
+    (a new connection on the 5-tuple is inspected again regardless). The evictor
     sweeps every 30 s, so an un-refreshed flow disappears within ~TTL + one sweep
     (~630 s). The default budget allows for that plus margin.
     """

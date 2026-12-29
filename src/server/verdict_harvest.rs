@@ -157,7 +157,8 @@ mod tests {
 
     fn verdict(rule_id: u64, packets: u64, bytes: u64, last_seen_ns: u64) -> FlowVerdict {
         FlowVerdict {
-            action: crate::types::PolicyAction::Pass as u32,
+            action: crate::types::PolicyAction::Pass as u16,
+            flags: 0,
             mac_tag: 0,
             timestamp_ns: 1000,
             expires_ns: 0,

@@ -455,6 +455,24 @@ tc_policy_write_verdict(const struct flow_key *flow, __u32 action,
   tc_verdict_update(flow, ifindex, &v, BPF_ANY);
 }
 
+/* Global so the verifier checks it once, on its own (see tc_ipv6_ext_walk). */
+__noinline int tc_fv_new_connection(struct __sk_buff *ctx, __u32 l4_off,
+                                    __u32 protocol, __u64 conn_tag) {
+  if (!ctx)
+    return 0;
+  return fv_new_connection((void *)(long)ctx->data,
+                           (void *)(long)ctx->data_end, l4_off, protocol,
+                           conn_tag);
+}
+
+/* What the verdict-cache check needs besides the packet and its flow, in one
+ * argument (BPF-to-BPF calls pass at most 5). */
+struct tc_fv_query {
+  const struct pkt_macs *macs;
+  __u32 l4_off;
+  __u64 rule_id; /* out: on a hit, the rule that produced the verdict */
+};
+
 /*
  * Check the flow verdict cache for a cached PASS/DROP decision.
  *
@@ -462,7 +480,7 @@ tc_policy_write_verdict(const struct flow_key *flow, __u32 action,
  * already updated the relevant counters, or -1 when there is no usable cached
  * decision and the caller should continue to policy lookup.
  *
- * On a hit, *rule_id_out is set to the verdict's originating rule_id (0 for
+ * On a hit, q->rule_id is set to the verdict's originating rule_id (0 for
  * default / SNI / IPS verdicts) so the caller can attribute the packet in the
  * flow cache tail call; untouched on a miss.
  *
@@ -470,11 +488,11 @@ tc_policy_write_verdict(const struct flow_key *flow, __u32 action,
  * also a miss, but one the caller must not replace.
  */
 static __always_inline int
-tc_check_flow_verdict_cache(struct global_stats *gs,
-                            const struct flow_key *flow, __u32 ifindex,
-                            __u32 pkt_len, __u64 *rule_id_out,
-                            const struct pkt_macs *macs) {
-  struct flow_verdict *fv = tc_verdict_lookup(flow, ifindex);
+tc_check_flow_verdict_cache(struct __sk_buff *ctx, struct global_stats *gs,
+                            const struct flow_key *flow,
+                            struct tc_fv_query *q) {
+  __u32 pkt_len = ctx->len;
+  struct flow_verdict *fv = tc_verdict_lookup(flow, ctx->ifindex);
   if (!fv)
     return -1;
 
@@ -486,8 +504,17 @@ tc_check_flow_verdict_cache(struct global_stats *gs,
 
   /* Only SNI / QUIC verdicts a MAC rule took part in carry a tag. */
   if (fv->mac_tag &&
-      fv->mac_tag != flow_mac_tag(&tc_mac_tag_secret, macs->src, macs->dst))
+      fv->mac_tag != flow_mac_tag(&tc_mac_tag_secret, q->macs->src,
+                                  q->macs->dst))
     return FV_MAC_MISMATCH;
+
+  /* An SNI verdict holds for one connection, not for the 5-tuple. */
+  if ((fv->flags & FV_FLAG_SNI) &&
+      tc_fv_new_connection(ctx, q->l4_off, flow->protocol, fv->conn_tag)) {
+    if (flow->protocol == PROTO_TCP)
+      fv->expires_ns = 1;
+    return -1;
+  }
 
   /* Coarse clock for last_seen_ns: tick granularity is far finer than anything
    * that reads it (verdict_harvest.rs, flow aging), and it costs a load rather
@@ -513,7 +540,7 @@ tc_check_flow_verdict_cache(struct global_stats *gs,
      * off the per-packet fast path. */
     if (fv->rule_id && gs)
       gs->policy_matches++;
-    *rule_id_out = fv->rule_id;
+    q->rule_id = fv->rule_id;
     return TC_ACT_SHOT;
   } else if (fv->action == ACTION_PASS) {
     /* Cached PASS verdict: flow previously inspected, pass through. */
@@ -527,7 +554,7 @@ tc_check_flow_verdict_cache(struct global_stats *gs,
     }
     if (fv->rule_id && gs)
       gs->policy_matches++;
-    *rule_id_out = fv->rule_id;
+    q->rule_id = fv->rule_id;
     return TC_ACT_OK;
   }
 
@@ -542,16 +569,12 @@ tc_check_flow_verdict_cache(struct global_stats *gs,
  * 512-byte combined stack limit, and main is the frame every callee stacks
  * onto.  The lookup/branch state also re-converges at the call boundary
  * instead of forking across the LPM walk.
- *
- * ifindex and pkt_len are packed into one __u64 (ifindex in the high 32 bits)
- * because BPF-to-BPF calls pass at most 5 register arguments.
  */
 static __noinline int
-tc_flow_verdict_cache_check(struct global_stats *gs,
-                            const struct flow_key *flow, __u64 ifindex_pktlen,
-                            __u64 *rule_id_out, const struct pkt_macs *macs) {
-  return tc_check_flow_verdict_cache(gs, flow, (__u32)(ifindex_pktlen >> 32),
-                                     (__u32)ifindex_pktlen, rule_id_out, macs);
+tc_flow_verdict_cache_check(struct __sk_buff *ctx, struct global_stats *gs,
+                            const struct flow_key *flow,
+                            struct tc_fv_query *q) {
+  return tc_check_flow_verdict_cache(ctx, gs, flow, q);
 }
 
 /*
@@ -754,10 +777,8 @@ int tc_policy_egress(struct __sk_buff *ctx) {
    * verdict directly here would skip per-flow IPFIX accounting for every
    * post-first packet of a cached flow. */
   {
-    __u64 fv_rule_id = 0;
-    int cached_verdict = tc_flow_verdict_cache_check(
-        gs, &flow_key, ((__u64)ctx->ifindex << 32) | pkt_len, &fv_rule_id,
-        &macs);
+    struct tc_fv_query q = {.macs = &macs, .l4_off = (__u32)l4_off};
+    int cached_verdict = tc_flow_verdict_cache_check(ctx, gs, &flow_key, &q);
     /* A verdict bound to other MACs: decide this packet, leave the entry. */
     mac_mismatch = cached_verdict == FV_MAC_MISMATCH;
     if (cached_verdict >= 0) {
@@ -771,7 +792,7 @@ int tc_policy_egress(struct __sk_buff *ctx) {
       if (cached_verdict == TC_ACT_OK)
         tc_clone_inspected_flow(ctx, &flow_key);
 #endif /* SURICATA_IPS */
-      TC_FLOW_CACHE_TAIL_CALL(ctx, &flow_key, pkt_len, fv_rule_id,
+      TC_FLOW_CACHE_TAIL_CALL(ctx, &flow_key, pkt_len, q.rule_id,
                               cached_verdict == TC_ACT_SHOT ? ACTION_DROP
                                                             : ACTION_PASS,
                               cached_verdict);
@@ -896,6 +917,7 @@ static __always_inline void tc_sni_write_verdict(const struct tc_pkt_meta *meta,
     return;
   struct flow_verdict v = {};
   v.action = action;
+  v.flags = FV_FLAG_SNI;
   v.expires_ns = now_ns + SNI_VERDICT_TTL_NS;
   if (mac_dep)
     v.mac_tag =

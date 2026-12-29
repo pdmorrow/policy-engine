@@ -315,11 +315,26 @@ Plain policy verdicts **never expire on time**: a PASS/DROP is a deterministic
 function of the 5-tuple and the current rule set, which is flushed from the cache
 the moment it changes (see below), and capacity is bounded by LRU eviction — so
 there is no time-based reason to drop them. SNI/QUIC verdicts *do* expire (10
-min) because they are keyed by the 5-tuple but decided by the SNI hostname, which
-is **not** part of the key: a reused 5-tuple (ephemeral-port reuse to a CDN /
-SAN-shared IP) can carry a different hostname on a later connection, and
-rule-change flushing does not cover that (the rules didn't change, the connection
-did). IPS/IDS verdicts keep short TTLs so Suricata re-inspects periodically.
+min), which reclaims the entries of finished connections. IPS/IDS verdicts keep
+short TTLs so Suricata re-inspects periodically.
+
+**SNI verdicts belong to one connection.** They are keyed by the 5-tuple but
+decided by the SNI hostname, which is **not** part of the key: a reused 5-tuple
+(ephemeral-port reuse to a CDN / SAN-shared IP) can carry a different hostname on
+the next connection. SNI and QUIC verdicts are therefore marked `FV_FLAG_SNI`, and
+the first packet of a new connection is a cache miss (`fv_new_connection`):
+
+- **TCP:** a SYN without ACK. It also expires the cached verdict, so the
+  connection is handled as on a fresh flow until its ClientHello arrives.
+- **QUIC:** an Initial whose Destination Connection ID differs from the one the
+  verdict was decided for (`conn_tag`, the DCID's first 8 bytes). The cached
+  verdict stays in place until userspace has decrypted the new ClientHello and
+  replaces it. The Initials a client sends *after* the server has answered carry
+  the server's ID and are inspected too; they can't be decrypted (the keys come
+  from the client's first DCID), so they change nothing.
+
+Suricata's DROP verdicts are not marked: they keep blocking the 5-tuple until
+they expire, whatever connections are opened on it.
 
 The cache maps are **`LRU_HASH`** (not plain `HASH`). With every flow seeded and
 plain policy verdicts never expiring, a plain hash would fill to

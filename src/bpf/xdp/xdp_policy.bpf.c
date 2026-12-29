@@ -532,6 +532,7 @@ static __always_inline void xdp_sni_write_verdict(const struct pkt_meta *meta,
     return;
   struct flow_verdict v = {};
   v.action = action;
+  v.flags = FV_FLAG_SNI;
   v.expires_ns = now_ns + SNI_VERDICT_TTL_NS;
   if (mac_dep)
     v.mac_tag = flow_mac_tag(&mac_tag_secret, meta->macs.src, meta->macs.dst);
@@ -1036,12 +1037,22 @@ static __noinline int xdp_mac_tag_mismatch(__u32 tag, const __u8 *src_mac,
   return tag != flow_mac_tag(&mac_tag_secret, src_mac, dst_mac);
 }
 
+/* Global so the verifier checks it once, on its own (see xdp_ipv6_ext_walk). */
+__noinline int xdp_fv_new_connection(struct xdp_md *ctx, __u32 l4_off,
+                                     __u32 protocol, __u64 conn_tag) {
+  if (!ctx)
+    return 0;
+  return fv_new_connection((void *)(long)ctx->data,
+                           (void *)(long)ctx->data_end, l4_off, protocol,
+                           conn_tag);
+}
+
 static __always_inline int
-check_flow_verdict_cache(struct global_stats *stats,
-                         const struct flow_key *flow, __u32 ifindex,
+check_flow_verdict_cache(struct xdp_md *ctx, struct global_stats *stats,
+                         const struct flow_key *flow, __u32 l4_off,
                          __u32 pkt_len, __u64 *rule_id_out,
                          const __u8 *src_mac, const __u8 *dst_mac) {
-  struct flow_verdict *fv = xdp_verdict_lookup(flow, ifindex);
+  struct flow_verdict *fv = xdp_verdict_lookup(flow, ctx->ingress_ifindex);
   if (!fv)
     return -1;
 
@@ -1056,6 +1067,14 @@ check_flow_verdict_cache(struct global_stats *stats,
   /* Only SNI / QUIC verdicts a MAC rule took part in carry a tag. */
   if (fv->mac_tag && xdp_mac_tag_mismatch(fv->mac_tag, src_mac, dst_mac))
     return FV_MAC_MISMATCH;
+
+  /* An SNI verdict holds for one connection, not for the 5-tuple. */
+  if ((fv->flags & FV_FLAG_SNI) &&
+      xdp_fv_new_connection(ctx, l4_off, flow->protocol, fv->conn_tag)) {
+    if (flow->protocol == PROTO_TCP)
+      fv->expires_ns = 1;
+    return -1;
+  }
 
   /* last_seen_ns wants a timestamp, not a stopwatch: its only readers are
    * verdict_harvest.rs (a 30-second sweep, 500 ms rate-limited reads) and flow
@@ -1316,7 +1335,7 @@ int xdp_policy_main(struct xdp_md *ctx) {
    * source.  A hit short-circuits the policy lookup at XDP line rate. */
   __u64 fv_rule_id = 0;
   int cached_verdict =
-      check_flow_verdict_cache(stats, &flow_key, ctx->ingress_ifindex, pkt_len,
+      check_flow_verdict_cache(ctx, stats, &flow_key, (__u32)l4_off, pkt_len,
                                &fv_rule_id, pkt_src_mac, pkt_dst_mac);
   /* A hit must still exit through FLOW_CACHE_TAIL_CALL: returning the verdict
    * directly here would skip per-flow IPFIX accounting AND the FIB-forwarding

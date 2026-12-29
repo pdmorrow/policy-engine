@@ -19,7 +19,7 @@ close is expected and ignored.
 
 Usage:
     tls_sni_send.py <server_ip> <server_port> <sni> [--pad-to N] [--dstopts N]
-                    [--no-sni] [--split N] [--raw TEXT]
+                    [--no-sni] [--split N] [--raw TEXT] [--repeat N] [--abort]
 
 `--pad-to N` adds a TLS Padding extension so the assembled record reaches
 at least N bytes.  Used to drive ClientHellos past `SNI_PULL_MAX` so the
@@ -38,12 +38,19 @@ them).  A small N puts the SNI in the second segment.
 `--raw TEXT` sends TEXT instead of a ClientHello (the `sni` argument is then
 ignored): a flow whose first payload isn't TLS.
 
+`--repeat N` sends the payload N times on the one connection, as separate TCP
+segments.
+
+`--abort` ends the connection with a RST instead of a FIN, which leaves no
+TIME_WAIT socket behind: the same source port can be used again at once.
+
 Exits 0 on send success, 1 on any failure.
 """
 
 import argparse
 import ipaddress
 import socket
+import struct
 import sys
 import time
 
@@ -182,6 +189,17 @@ def main() -> int:
         default=None,
         help="Send this text instead of a ClientHello.",
     )
+    parser.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="Send the payload N times on the same connection.",
+    )
+    parser.add_argument(
+        "--abort",
+        action="store_true",
+        help="Close with a RST, so the source port can be reused at once.",
+    )
     args = parser.parse_args()
     v6 = ipaddress.ip_address(args.server_ip).version == 6
     if args.dstopts and not v6:
@@ -225,15 +243,26 @@ def main() -> int:
             time.sleep(0.3)
             sock.sendall(wire[args.split :])
         else:
-            sock.sendall(wire)
+            if args.repeat > 1:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            for i in range(args.repeat):
+                if i:
+                    time.sleep(0.2)
+                sock.sendall(wire)
+        if args.abort:
+            time.sleep(0.2)  # let the payload go out first
+            sock.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+            )
         print(
             f"sent {len(wire)} bytes to {args.server_ip}:{args.server_port} sni={args.sni}"
         )
     finally:
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+        if not args.abort:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         sock.close()
 
     return 0

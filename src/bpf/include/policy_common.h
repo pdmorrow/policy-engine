@@ -150,13 +150,13 @@ _Static_assert(MAX_L4_OFF + 0x400 <= 0x3000, "MAX_L4_OFF too close to 0x3000");
  * evicted flow just pays one more LPM walk).  0 = never; check_flow_verdict_cache
  * treats expires_ns == 0 as non-expiring.
  *
- * SNI/QUIC verdicts DO expire on time (10 min).  They are keyed by the 5-tuple
- * but the decision depends on the SNI hostname, which is NOT part of the key: a
- * reused 5-tuple (client ephemeral-port reuse to a CDN / SAN-shared IP) can
- * carry a different hostname on a later connection, so a long-lived entry would
- * mis-apply.  Rule-change flushing does not cover this (the rules didn't change,
- * the connection did), so a bounded TTL is the only safeguard.  Kept in sync
- * with QUIC_VERDICT_TTL_NS in src/server/event_stream.rs.
+ * SNI/QUIC verdicts are keyed by the 5-tuple but the decision depends on the
+ * SNI hostname, which is NOT part of the key: a reused 5-tuple (client
+ * ephemeral-port reuse to a CDN / SAN-shared IP) can carry a different hostname
+ * on a later connection.  They are marked FV_FLAG_SNI, and the first packet of
+ * a new connection does not use them (see fv_new_connection).  They also expire
+ * on time (10 min), which reclaims the entries of finished connections.  Kept
+ * in sync with QUIC_VERDICT_TTL_NS in src/server/event_stream.rs.
  *
  * IPS/IDS verdicts use the short INSPECT_PASS_VERDICT_TTL_NS so Suricata
  * re-inspects periodically. */
@@ -487,11 +487,16 @@ flow_inspect_key_from_flow_reversed(struct flow_inspect_key *k,
  * would misattribute harvested counters to the wrong rule.
  */
 struct flow_verdict {
-  __u32 action;       /* ACTION_PASS or ACTION_DROP */
+  __u16 action;       /* ACTION_PASS or ACTION_DROP */
+  __u16 flags;        /* FV_FLAG_* */
   __u32 mac_tag;      /* 0, or the flow_mac_tag() of the L2 addresses an SNI/QUIC
                          verdict was decided for — see flow_mac_tag */
-  __u64 timestamp_ns; /* When the verdict was set; part of the entry identity
-                         userspace uses to detect in-place replacement */
+  union {
+    __u64 timestamp_ns; /* When the verdict was set; part of the entry identity
+                           userspace uses to detect in-place replacement */
+    __u64 conn_tag;     /* FV_FLAG_SNI: the QUIC connection it was decided for,
+                           0 for TCP — see fv_new_connection */
+  };
   __u64 expires_ns;   /* Auto-expire timestamp (0 = never) */
   __u64 packets;      /* Packets matched by this verdict */
   __u64 bytes;        /* Bytes matched by this verdict */
@@ -506,6 +511,66 @@ struct flow_verdict {
                          verdict_harvest.rs) so the per-packet fast path
                          avoids a HASH lookup and two shared atomic adds. */
 }; /* 56 bytes */
+_Static_assert(sizeof(struct flow_verdict) == 56, "flow_verdict layout");
+
+/* flow_verdict.flags.  Keep in sync with FV_FLAG_SNI in src/types.rs. */
+#define FV_FLAG_SNI (1 << 0) /* Decided by a connection's SNI (TLS or QUIC) */
+
+/*
+ * Does this packet start a new connection on a 5-tuple whose cached verdict was
+ * decided by the SNI of an earlier one (FV_FLAG_SNI)?  If so that verdict must
+ * not be used: the new connection may name another site.
+ *
+ * TCP: a SYN.  It comes before the ClientHello, so the caller also expires the
+ * verdict; the segments in between are then handled as on a fresh flow.  A
+ * stray SYN on a live connection makes it lose its verdict, and its later
+ * segments get the no-match one.
+ *
+ * QUIC: an Initial whose Destination Connection ID isn't the one the verdict was
+ * decided for (conn_tag: the DCID's first 8 bytes).  Clients pick a random DCID
+ * of at least 8 bytes per connection and retransmit with the same one.  Once the
+ * server has answered, the client's Initials carry the server's ID and also end
+ * up here; userspace can't decrypt those, so the verdict must stay in place for
+ * the rest of that connection, and is only replaced once the SNI of a new one is
+ * known.  A shorter DCID is never compared, and one of length 0 can't be
+ * inspected at all, so it keeps the verdict.
+ */
+static __always_inline int fv_new_connection(const void *data,
+                                             const void *data_end,
+                                             __u32 l4_off, __u32 protocol,
+                                             __u64 conn_tag) {
+  /* The barrier makes the check below and the pointer use the same register;
+   * otherwise clang compares a copy and the verifier loses the bound. */
+  __u64 off = l4_off;
+  __asm__ volatile("" : "+r"(off));
+  if (off == 0 || off > MAX_L4_OFF) /* 0: non-first fragment */
+    return 0;
+  const __u8 *h = (const __u8 *)data + off;
+  if (protocol == PROTO_TCP) {
+    if ((const void *)(h + 14) > data_end)
+      return 0;
+    return (h[13] & 0x12) == 0x02; /* SYN without ACK */
+  }
+  if (protocol != PROTO_UDP)
+    return 0;
+
+  h += 8; /* UDP header */
+  if ((const void *)(h + 14) > data_end)
+    return 0;
+  if ((h[0] & 0xC0) != 0xC0) /* long header, fixed bit */
+    return 0;
+  __u32 version = ((__u32)h[1] << 24) | ((__u32)h[2] << 16) |
+                  ((__u32)h[3] << 8) | h[4];
+  __u8 long_type = (h[0] >> 4) & 0x03;
+  if (!(version == QUIC_VERSION_V1 && long_type == 0) &&
+      !(version == QUIC_VERSION_V2 && long_type == 1))
+    return 0; /* not an Initial */
+  if (h[5] < 8)
+    return h[5] != 0;
+  __u64 tag;
+  __builtin_memcpy(&tag, h + 6, sizeof(tag));
+  return tag != conn_tag;
+}
 
 /*
  * MAC binding for SNI / QUIC verdicts.
