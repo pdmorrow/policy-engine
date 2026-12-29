@@ -425,18 +425,13 @@ class TestScheduledRuleSchedulerTransitions:
         nodes,
     ):
         """
-        Add an active rule whose window ends 10 s from now.
+        Add an active rule whose window ends at the next full minute.
         After the scheduler tick the rule must move to inactive state.
-
-        Strategy: compute a window [now-1 min, now+10 s), add rule (active),
-        sleep until window ends + scheduler tick, assert state=inactive.
         """
         server = nodes["server"]
         wm = self._get_server_week_minutes(server)
-        # start = 1 minute ago (mod week), end = wm itself (already past by
-        # the time we check after _SCHEDULER_WAIT seconds)
         start_wm = (wm - 1) % 10080
-        end_wm = wm  # window ends at current minute; we'll be past it soon
+        end_wm = (wm + 1) % 10080  # the end is not part of the window
 
         start_dow, start_rem = divmod(start_wm, 1440)
         start_h, start_m = divmod(start_rem, 60)
@@ -459,15 +454,12 @@ class TestScheduledRuleSchedulerTransitions:
         # Verify initially active
         managed = graphql_client.managed_rules(direction="ingress")
         mr = next((r for r in managed if r.rule_id == 8020), None)
-        if mr is None or mr.rule_state != "active":
-            pytest.skip(
-                "Window boundary arithmetic did not produce an active rule — skipping"
-            )
+        assert mr is not None and mr.rule_state == "active", mr
 
         logger.info(
             f"Waiting {_SCHEDULER_WAIT}s for window to close + scheduler tick..."
         )
-        time.sleep(_SCHEDULER_WAIT + 70)  # window is 1 min wide; wait a full min + tick
+        time.sleep(_SCHEDULER_WAIT + 70)  # up to a full min + tick
 
         managed_after = graphql_client.managed_rules(direction="ingress")
         mr_after = next((r for r in managed_after if r.rule_id == 8020), None)
