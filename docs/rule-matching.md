@@ -875,8 +875,8 @@ windows). Rules with either constraint are called *managed rules* and are
 tracked separately from permanent rules in the rule registry. TTL and schedule
 are mutually exclusive.
 
-The scheduler runs every 30 seconds, so removal or window transitions may lag by
-up to that interval.
+Each rule has its own timer, so removals and window transitions happen when they
+are due. `addRules` treats these rules the same way as `addRule`.
 
 ### TTL rules
 
