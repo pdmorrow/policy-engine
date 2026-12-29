@@ -10,6 +10,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
 use libc::{IPPROTO_ICMP, IPPROTO_ICMPV6};
 use log::{debug, info, warn};
+use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 use tokio::sync::broadcast;
 
@@ -272,6 +273,52 @@ struct CandidateMatch<'a> {
     dst_mac: Option<[u8; 6]>,
 }
 
+/// Where a rule being installed comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleOrigin {
+    /// A request.  All or nothing: any problem rejects the rule.
+    New,
+    /// The saved state, or a schedule window that opened.  The rule has been
+    /// accepted before, so as much of it as possible is installed.  In
+    /// particular, a rule for any address saved by a version that installed it
+    /// for IPv4 only may not fit next to the IPv6 rules already there, and must
+    /// then keep working for IPv4.
+    Saved,
+}
+
+/// The LPM keys of a rule, in the maps of its address family.
+#[derive(Debug, Clone, Copy)]
+enum RuleKeys {
+    V4(SrcLpmKeyV4, LpmKeyV4),
+    V6(SrcLpmKeyV6, LpmKeyV6),
+}
+
+impl RuleKeys {
+    fn new(ifindex: u32, m: &RuleMatch) -> Result<Self> {
+        use ipnetwork::IpNetwork::{V4, V6};
+        match (&m.src_net, &m.dst_net) {
+            (V4(s), V4(d)) => Ok(Self::V4(
+                SrcLpmKeyV4::new(ifindex, s.network(), s.prefix()),
+                LpmKeyV4::new(d.network(), d.prefix()),
+            )),
+            (V6(s), V6(d)) => Ok(Self::V6(
+                SrcLpmKeyV6::new(ifindex, s.network(), s.prefix()),
+                LpmKeyV6::new(d.network(), d.prefix()),
+            )),
+            _ => Err(anyhow!(
+                "Source and destination must be the same IP version"
+            )),
+        }
+    }
+
+    fn family(&self) -> &'static str {
+        match self {
+            Self::V4(..) => "IPv4",
+            Self::V6(..) => "IPv6",
+        }
+    }
+}
+
 impl PolicyService {
     /// Create a new policy service with the given BPF operations implementation.
     ///
@@ -380,7 +427,7 @@ impl PolicyService {
             // Ensure the ID is set so add_rule_inner reuses it.
             let mut params = persisted.params;
             params.id = Some(persisted.id);
-            match self.add_rule_unattached(params) {
+            match self.add_rule_unattached(params, RuleOrigin::Saved) {
                 Ok(_) => restored += 1,
                 Err(e) => warn!(
                     "restore: failed to restore rule {}: {:#} — skipping",
@@ -961,12 +1008,16 @@ impl PolicyService {
     /// Add a policy rule
     pub fn add_rule(&mut self, params: AddRuleParams) -> Result<OperationResult> {
         self.check_attachments(params.direction)?;
-        self.add_rule_unattached(params)
+        self.add_rule_unattached(params, RuleOrigin::New)
     }
 
     /// [`Self::add_rule`] without requiring an attached program, for restoring
     /// rules before the programs are attached.
-    fn add_rule_unattached(&mut self, params: AddRuleParams) -> Result<OperationResult> {
+    fn add_rule_unattached(
+        &mut self,
+        params: AddRuleParams,
+        origin: RuleOrigin,
+    ) -> Result<OperationResult> {
         // Validate lifecycle params up-front.
         if params.expires_after_secs.is_some() && params.schedule.is_some() {
             return Err(anyhow!(
@@ -980,7 +1031,7 @@ impl PolicyService {
         let num_actions = params.actions.len();
         let lifecycle = self.build_lifecycle(&params);
 
-        let rule_id = self.add_rule_inner(params.clone())?;
+        let rule_id = self.add_rule_inner(params.clone(), origin)?;
         // Keep the id add_rule_inner assigned: the scheduler re-adds these
         // params on each window open, and must install under the same id that
         // the registry (and deactivation) knows the rule by.
@@ -1075,42 +1126,60 @@ impl PolicyService {
         }
     }
 
-    /// Delete a rule from the BPF maps by ID (helper used by the scheduler and
-    /// public `delete_rule`).  Does NOT touch the registry or the saved copy: a
-    /// scheduled rule outside its window must still exist after a restart.
-    fn delete_rule_by_id(&mut self, rule_id: u64, direction: Direction) -> Result<()> {
-        // Search IPv4 rules
-        let v4_rules = self.bpf_ops.list_policy_rules_v4(direction)?;
-        for (src_key, dst_key, rule) in &v4_rules {
-            if rule.rule_id == rule_id {
-                self.bpf_ops
-                    .delete_policy_rule_v4(src_key, dst_key, rule_id, direction)?;
-                if rule.sni_match_type != SNI_MATCH_NONE {
-                    let _ = self.bpf_ops.delete_sni_rule(rule_id, direction);
-                }
-                if let Err(e) = self.bpf_ops.clear_rule_stats(rule_id, direction) {
-                    warn!("Failed to clear rule {} stats on delete: {:#}", rule_id, e);
-                }
-                return Ok(());
-            }
+    /// Remove a rule from the BPF maps by ID, both copies of a rule for any
+    /// address included.  Returns whether it was installed.  Does NOT touch the
+    /// registry or the saved copy: a scheduled rule outside its window must
+    /// still exist after a restart.
+    fn delete_rule_by_id(&mut self, rule_id: u64, direction: Direction) -> Result<bool> {
+        let mut v4 = self.bpf_ops.list_policy_rules_v4(direction)?;
+        let mut v6 = self.bpf_ops.list_policy_rules_v6(direction)?;
+        v4.retain(|(_, _, rule)| rule.rule_id == rule_id);
+        v6.retain(|(_, _, rule)| rule.rule_id == rule_id);
+        self.delete_rule_copies(rule_id, &(v4, v6), direction)
+    }
+
+    /// Remove a rule given its entries in the BPF maps, see
+    /// [`Self::delete_rule_by_id`].
+    fn delete_rule_copies(
+        &mut self,
+        rule_id: u64,
+        (v4, v6): &LpmRuleLists,
+        direction: Direction,
+    ) -> Result<bool> {
+        for (src_key, dst_key, _) in v4 {
+            self.bpf_ops
+                .delete_policy_rule_v4(src_key, dst_key, rule_id, direction)?;
         }
-        // Search IPv6 rules
-        let v6_rules = self.bpf_ops.list_policy_rules_v6(direction)?;
-        for (src_key, dst_key, rule) in &v6_rules {
-            if rule.rule_id == rule_id {
-                self.bpf_ops
-                    .delete_policy_rule_v6(src_key, dst_key, rule_id, direction)?;
-                if rule.sni_match_type != SNI_MATCH_NONE {
-                    let _ = self.bpf_ops.delete_sni_rule(rule_id, direction);
-                }
-                if let Err(e) = self.bpf_ops.clear_rule_stats(rule_id, direction) {
-                    warn!("Failed to clear rule {} stats on delete: {:#}", rule_id, e);
-                }
-                return Ok(());
-            }
+        for (src_key, dst_key, _) in v6 {
+            self.bpf_ops
+                .delete_policy_rule_v6(src_key, dst_key, rule_id, direction)?;
         }
-        // Not in BPF maps (may already have been removed); treat as success.
-        Ok(())
+        let v4_rule = v4.first().map(|(_, _, rule)| rule);
+        let Some(rule) = v4_rule.or(v6.first().map(|(_, _, rule)| rule)) else {
+            return Ok(false);
+        };
+        if rule.sni_match_type != SNI_MATCH_NONE {
+            let _ = self.bpf_ops.delete_sni_rule(rule_id, direction);
+        }
+        if rule.mac_match_flags != 0 {
+            let _ = self.bpf_ops.delete_mac_rule(rule_id, direction);
+        }
+        if let Err(e) = self.bpf_ops.clear_rule_stats(rule_id, direction) {
+            warn!("Failed to clear rule {} stats on delete: {:#}", rule_id, e);
+        }
+        Ok(true)
+    }
+
+    /// Drop every other trace of a deleted rule: the saved copy, so that it does
+    /// not reappear after a restart, its registry entry, and its timer.  Returns
+    /// whether it was registered.
+    fn forget_rule(&mut self, rule_id: u64) -> bool {
+        if let Err(e) = self.state_store.delete_rule(rule_id) {
+            warn!("state_store: failed to remove rule {}: {:#}", rule_id, e);
+        }
+        let registered = self.rule_registry.remove(rule_id).is_some();
+        self.send_timer_remove(rule_id);
+        registered
     }
 
     /// Emit a rule lifecycle event on the broadcast channel (no-op if no sender
@@ -1205,7 +1274,7 @@ impl PolicyService {
                     }
                     RuleState::Inactive => {
                         // Window just opened — activate.
-                        match self.add_rule_inner(params) {
+                        match self.add_rule_inner(params, RuleOrigin::Saved) {
                             Ok(_) => {
                                 if let Some(m) = self.rule_registry.get_mut(rule_id) {
                                     m.state = RuleState::Active;
@@ -1280,7 +1349,7 @@ impl PolicyService {
         }
 
         for (i, params) in rules.into_iter().enumerate() {
-            match self.add_rule_inner(params) {
+            match self.add_rule_inner(params, RuleOrigin::New) {
                 Ok(rule_id) => {
                     results.push(RuleBatchResult {
                         index: i,
@@ -1311,7 +1380,7 @@ impl PolicyService {
     }
 
     /// Inner add_rule logic — skips attachment and program checks (caller must ensure).
-    fn add_rule_inner(&mut self, params: AddRuleParams) -> Result<u64> {
+    fn add_rule_inner(&mut self, params: AddRuleParams, origin: RuleOrigin) -> Result<u64> {
         // Validate actions
         if params.actions.is_empty() {
             return Err(anyhow!("At least one action must be specified"));
@@ -1338,13 +1407,10 @@ impl PolicyService {
                 .unwrap_or(1)
         });
 
-        let RuleMatch {
-            src_net,
-            dst_net,
-            protocol,
-            sni: sni_config,
-        } = parse_rule_match(&params)?;
-        let protocol = Protocol::new(protocol);
+        // One entry per address family the rule applies to.
+        let matches = parse_rule_match(&params)?;
+        let sni_config = matches[0].sni.clone();
+        let protocol = Protocol::new(matches[0].protocol);
 
         // SNI matching applies to either TCP (TLS handshake, parsed in-kernel
         // by the SNI tail call) or UDP (QUIC Initial, decrypted in userspace by
@@ -1393,114 +1459,84 @@ impl PolicyService {
             dst_mac: params.dst_mac,
         };
 
-        // Scheduled rules outside their window are not in the maps, so the
-        // installed-rule checks below can't see them; compare against their
-        // registered params instead, or the pair would clash on activation.
-        if let Some(existing_id) = self.find_duplicate_inactive_rule(&params, rule_id) {
-            return Err(anyhow!(
-                "A rule with identical match criteria already exists (rule {}, scheduled, currently inactive) on this interface/direction",
-                existing_id
-            ));
+        let mut copies = Vec::with_capacity(matches.len());
+        for m in &matches {
+            let mut rule = L4Rule {
+                sport: params.sport,
+                dport: params.dport,
+                protocol: m.protocol,
+                sni_match_type: sni_config.as_ref().map_or(SNI_MATCH_NONE, |(mt, _)| *mt),
+                rule_id,
+                quic_version: params.quic_version,
+                ..L4Rule::default()
+            };
+            rule.set_actions(&lpm_actions);
+            rule.set_mac_filter(params.src_mac, params.dst_mac);
+            copies.push((RuleKeys::new(params.ifindex, m)?, rule));
         }
 
-        match (&src_net, &dst_net) {
-            (ipnetwork::IpNetwork::V4(s), ipnetwork::IpNetwork::V4(d)) => {
-                let src_key = SrcLpmKeyV4::new(params.ifindex, s.network(), s.prefix());
-                let dst_key = LpmKeyV4::new(d.network(), d.prefix());
-                let mut rule = L4Rule {
-                    sport: params.sport,
-                    dport: params.dport,
-                    protocol: *protocol,
-                    sni_match_type: sni_config.as_ref().map_or(SNI_MATCH_NONE, |(mt, _)| *mt),
-                    rule_id,
-                    quic_version: params.quic_version,
-                    ..L4Rule::default()
-                };
-                rule.set_actions(&lpm_actions);
-                rule.set_mac_filter(params.src_mac, params.dst_mac);
+        let installed: LpmRuleLists = (
+            self.bpf_ops.list_policy_rules_v4(params.direction)?,
+            self.bpf_ops.list_policy_rules_v6(params.direction)?,
+        );
 
-                let installed = self.bpf_ops.list_policy_rules_v4(params.direction)?;
-                if let Some(existing_id) = self.find_duplicate_rule_v4(
-                    &installed,
-                    &src_key,
-                    &dst_key,
-                    &rule,
-                    &candidate,
-                    params.direction,
-                )? {
-                    return Err(anyhow!(
-                        "A rule with identical match criteria already exists (rule {}) on this interface/direction",
-                        existing_id
-                    ));
-                }
-
-                // Inactive scheduled rules hold no map entries but will be
-                // installed when their window opens, so their prefixes count.
-                let inactive = self.inactive_rule_keys_v4(params.direction, rule_id);
-                check_lpm_nesting_v4(
-                    installed
-                        .iter()
-                        .map(|(s, d, _)| (*s, *d))
-                        .chain(inactive.iter().copied()),
-                    &src_key,
-                    &dst_key,
-                )?;
-
-                self.bpf_ops
-                    .add_policy_rule_v4(&src_key, &dst_key, &rule, params.direction)
-                    .context("Failed to add rule")?;
-            }
-            (ipnetwork::IpNetwork::V6(s), ipnetwork::IpNetwork::V6(d)) => {
-                let src_key = SrcLpmKeyV6::new(params.ifindex, s.network(), s.prefix());
-                let dst_key = LpmKeyV6::new(d.network(), d.prefix());
-                let mut rule = L4Rule {
-                    sport: params.sport,
-                    dport: params.dport,
-                    protocol: *protocol,
-                    sni_match_type: sni_config.as_ref().map_or(SNI_MATCH_NONE, |(mt, _)| *mt),
-                    rule_id,
-                    quic_version: params.quic_version,
-                    ..L4Rule::default()
-                };
-                rule.set_actions(&lpm_actions);
-                rule.set_mac_filter(params.src_mac, params.dst_mac);
-
-                let installed = self.bpf_ops.list_policy_rules_v6(params.direction)?;
-                if let Some(existing_id) = self.find_duplicate_rule_v6(
-                    &installed,
-                    &src_key,
-                    &dst_key,
-                    &rule,
-                    &candidate,
-                    params.direction,
-                )? {
-                    return Err(anyhow!(
-                        "A rule with identical match criteria already exists (rule {}) on this interface/direction",
-                        existing_id
-                    ));
-                }
-
-                // Inactive scheduled rules hold no map entries but will be
-                // installed when their window opens, so their prefixes count.
-                let inactive = self.inactive_rule_keys_v6(params.direction, rule_id);
-                check_lpm_nesting_v6(
-                    installed
-                        .iter()
-                        .map(|(s, d, _)| (*s, *d))
-                        .chain(inactive.iter().copied()),
-                    &src_key,
-                    &dst_key,
-                )?;
-
-                self.bpf_ops
-                    .add_policy_rule_v6(&src_key, &dst_key, &rule, params.direction)
-                    .context("Failed to add rule")?;
-            }
-            _ => {
+        // Saved rules passed this check when they were added.
+        if origin == RuleOrigin::New {
+            // Scheduled rules outside their window are not in the maps, so the
+            // installed-rule check below can't see them; compare against their
+            // registered params instead, or the pair would clash on activation.
+            if let Some(existing_id) = self.find_duplicate_inactive_rule(&params, rule_id) {
                 return Err(anyhow!(
-                    "Source and destination must be the same IP version"
+                    "A rule with identical match criteria already exists (rule {}, scheduled, currently inactive) on this interface/direction",
+                    existing_id
                 ));
             }
+            if let Some(existing_id) =
+                self.find_duplicate_rule(&installed, &copies, &candidate, params.direction)
+            {
+                return Err(anyhow!(
+                    "A rule with identical match criteria already exists (rule {}) on this interface/direction",
+                    existing_id
+                ));
+            }
+        }
+
+        let mut done: Vec<RuleKeys> = Vec::with_capacity(copies.len());
+        let mut failure = None;
+        for (keys, rule) in &copies {
+            let result = self
+                .check_nesting(&installed, keys, rule_id, params.direction)
+                .and_then(|_| self.install_rule_copy(keys, rule, params.direction));
+            match result {
+                Ok(()) => done.push(*keys),
+                Err(e) => {
+                    failure = Some((keys.family(), e));
+                    if origin == RuleOrigin::New {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((family, e)) = failure {
+            if origin == RuleOrigin::New || done.is_empty() {
+                // Adding a rule again under its ID must not remove it.
+                let was_installed = installed.0.iter().any(|(_, _, r)| r.rule_id == rule_id)
+                    || installed.1.iter().any(|(_, _, r)| r.rule_id == rule_id);
+                for keys in done.iter().filter(|_| !was_installed) {
+                    if let Err(e) = self.remove_rule_copy(keys, rule_id, params.direction) {
+                        warn!("Failed to undo adding rule {}: {:#}", rule_id, e);
+                    }
+                }
+                return Err(if copies.len() > 1 {
+                    e.context(format!("The rule could not be installed for {}", family))
+                } else {
+                    e
+                });
+            }
+            warn!(
+                "Rule {} applies to any address but could not be installed for {}: {:#}",
+                rule_id, family, e
+            );
         }
 
         // Write SNI pattern to the dedicated sni_rules map.
@@ -1632,10 +1668,12 @@ impl PolicyService {
                     && m.state == RuleState::Inactive
                     && m.rule_id != exclude_id
             })
-            .filter_map(|m| {
+            .flat_map(|m| {
+                let ifindex = m.params.ifindex;
                 parse_rule_nets(&m.params)
-                    .ok()
-                    .map(|(s, d)| (s, d, m.params.ifindex))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(move |(s, d)| (s, d, ifindex))
             })
     }
 
@@ -1673,62 +1711,106 @@ impl PolicyService {
             .collect()
     }
 
-    /// Return the rule_id of an already-installed IPv4 rule whose full match
-    /// criteria (interface, src/dst prefix, ports, protocol, SNI, QUIC, MAC) are
-    /// identical to the candidate, or `None` if no such rule exists. Rules with
-    /// the same `rule_id` as the candidate are skipped so restore and scheduled
-    /// re-activation never collide with themselves.
-    fn find_duplicate_rule_v4(
+    /// Return the rule_id of an already-installed rule whose full match criteria
+    /// (interface, src/dst prefix, ports, protocol, SNI, QUIC, MAC) are identical
+    /// to the candidate's, or `None` if there is none.  Rules with the same
+    /// `rule_id` as the candidate are skipped so that re-adding a rule never
+    /// collides with itself.
+    ///
+    /// Identical includes the address families: a rule for any address and one
+    /// for `0.0.0.0/0` or `::/0` can exist side by side.
+    fn find_duplicate_rule(
         &self,
-        installed: &[(SrcLpmKeyV4, LpmKeyV4, L4Rule)],
-        src_key: &SrcLpmKeyV4,
-        dst_key: &LpmKeyV4,
-        rule: &L4Rule,
+        (v4, v6): &LpmRuleLists,
+        copies: &[(RuleKeys, L4Rule)],
         new: &CandidateMatch,
         direction: Direction,
-    ) -> Result<Option<u64>> {
-        for (e_src, e_dst, e_rule) in installed {
-            if e_rule.rule_id == rule.rule_id {
-                continue;
-            }
-            if e_src.ifindex == src_key.ifindex
-                && e_src.prefixlen == src_key.prefixlen
-                && e_src.addr == src_key.addr
-                && e_dst.prefixlen == dst_key.prefixlen
-                && e_dst.addr == dst_key.addr
-                && self.l4_match_equal(rule, new, e_rule, direction)
-            {
-                return Ok(Some(e_rule.rule_id));
-            }
+    ) -> Option<u64> {
+        let any_ids = any_address_rule_ids(v4, v6);
+        let (keys, rule) = copies.first()?;
+        // The copies of a rule for any address are the same in both families, so
+        // comparing one of them is enough.
+        let is_duplicate = |existing: &L4Rule| {
+            existing.rule_id != rule.rule_id
+                && any_ids.contains(&{ existing.rule_id }) == (copies.len() > 1)
+                && self.l4_match_equal(rule, new, existing, direction)
+        };
+        match keys {
+            RuleKeys::V4(src, dst) => v4
+                .iter()
+                .find(|(e_src, e_dst, e_rule)| {
+                    e_src.as_bytes() == src.as_bytes()
+                        && e_dst.as_bytes() == dst.as_bytes()
+                        && is_duplicate(e_rule)
+                })
+                .map(|(_, _, r)| r.rule_id),
+            RuleKeys::V6(src, dst) => v6
+                .iter()
+                .find(|(e_src, e_dst, e_rule)| {
+                    e_src.as_bytes() == src.as_bytes()
+                        && e_dst.as_bytes() == dst.as_bytes()
+                        && is_duplicate(e_rule)
+                })
+                .map(|(_, _, r)| r.rule_id),
         }
-        Ok(None)
     }
 
-    /// IPv6 counterpart of [`find_duplicate_rule_v4`].
-    fn find_duplicate_rule_v6(
+    /// Check that the data plane's lookup still reaches every rule after adding
+    /// one with these keys.
+    fn check_nesting(
         &self,
-        installed: &[(SrcLpmKeyV6, LpmKeyV6, L4Rule)],
-        src_key: &SrcLpmKeyV6,
-        dst_key: &LpmKeyV6,
-        rule: &L4Rule,
-        new: &CandidateMatch,
+        (v4, v6): &LpmRuleLists,
+        keys: &RuleKeys,
+        rule_id: u64,
         direction: Direction,
-    ) -> Result<Option<u64>> {
-        for (e_src, e_dst, e_rule) in installed {
-            if e_rule.rule_id == rule.rule_id {
-                continue;
-            }
-            if e_src.ifindex == src_key.ifindex
-                && e_src.prefixlen == src_key.prefixlen
-                && e_src.addr == src_key.addr
-                && e_dst.prefixlen == dst_key.prefixlen
-                && e_dst.addr == dst_key.addr
-                && self.l4_match_equal(rule, new, e_rule, direction)
-            {
-                return Ok(Some(e_rule.rule_id));
-            }
+    ) -> Result<()> {
+        // Inactive scheduled rules hold no map entries but will be installed
+        // when their window opens, so their prefixes count.
+        match keys {
+            RuleKeys::V4(src, dst) => check_lpm_nesting_v4(
+                v4.iter()
+                    .map(|(s, d, _)| (*s, *d))
+                    .chain(self.inactive_rule_keys_v4(direction, rule_id)),
+                src,
+                dst,
+            ),
+            RuleKeys::V6(src, dst) => check_lpm_nesting_v6(
+                v6.iter()
+                    .map(|(s, d, _)| (*s, *d))
+                    .chain(self.inactive_rule_keys_v6(direction, rule_id)),
+                src,
+                dst,
+            ),
         }
-        Ok(None)
+    }
+
+    fn install_rule_copy(
+        &mut self,
+        keys: &RuleKeys,
+        rule: &L4Rule,
+        direction: Direction,
+    ) -> Result<()> {
+        match keys {
+            RuleKeys::V4(src, dst) => self.bpf_ops.add_policy_rule_v4(src, dst, rule, direction),
+            RuleKeys::V6(src, dst) => self.bpf_ops.add_policy_rule_v6(src, dst, rule, direction),
+        }
+        .context("Failed to add rule")
+    }
+
+    fn remove_rule_copy(
+        &mut self,
+        keys: &RuleKeys,
+        rule_id: u64,
+        direction: Direction,
+    ) -> Result<()> {
+        match keys {
+            RuleKeys::V4(src, dst) => self
+                .bpf_ops
+                .delete_policy_rule_v4(src, dst, rule_id, direction),
+            RuleKeys::V6(src, dst) => self
+                .bpf_ops
+                .delete_policy_rule_v6(src, dst, rule_id, direction),
+        }
     }
 
     /// Delete a policy rule by ID.
@@ -1737,147 +1819,51 @@ impl PolicyService {
         let rule_id = params.id;
         self.ensure_direction_loaded(direction)?;
 
-        // Search IPv4 rules
-        let v4_rules = self.bpf_ops.list_policy_rules_v4(direction)?;
-
-        for (src_key, dst_key, rule) in &v4_rules {
-            if rule.rule_id == rule_id {
-                self.bpf_ops
-                    .delete_policy_rule_v4(src_key, dst_key, rule_id, direction)?;
-                if rule.sni_match_type != crate::types::SNI_MATCH_NONE {
-                    let _ = self.bpf_ops.delete_sni_rule(rule_id, direction);
-                }
-                if rule.mac_match_flags != 0 {
-                    let _ = self.bpf_ops.delete_mac_rule(rule_id, direction);
-                }
-                if let Err(e) = self.bpf_ops.clear_rule_stats(rule_id, direction) {
-                    warn!("Failed to clear rule {} stats on delete: {:#}", rule_id, e);
-                }
-                // Drop the persisted copy so the rule does not reappear
-                // after a restart.
-                if let Err(e) = self.state_store.delete_rule(rule_id) {
-                    warn!("state_store: failed to remove rule {}: {:#}", rule_id, e);
-                }
-                // Remove from managed registry if present and cancel timer.
-                self.rule_registry.remove(rule_id);
-                self.send_timer_remove(rule_id);
-                self.invalidate_flow_verdicts(direction);
-                self.emit_rule_event("deleted", rule_id, direction, None);
-                return Ok(OperationResult::success(format!(
-                    "Deleted rule {}",
-                    rule_id
-                )));
-            }
+        let installed = self.delete_rule_by_id(rule_id, direction)?;
+        // A scheduled rule outside its window is registered but not installed.
+        if !installed && self.rule_registry.get(rule_id).is_none() {
+            return Err(anyhow!("Rule {} not found", rule_id));
         }
-
-        // Search IPv6 rules
-        let v6_rules = self.bpf_ops.list_policy_rules_v6(direction)?;
-
-        for (src_key, dst_key, rule) in &v6_rules {
-            if rule.rule_id == rule_id {
-                self.bpf_ops
-                    .delete_policy_rule_v6(src_key, dst_key, rule_id, direction)?;
-                if rule.sni_match_type != crate::types::SNI_MATCH_NONE {
-                    let _ = self.bpf_ops.delete_sni_rule(rule_id, direction);
-                }
-                if rule.mac_match_flags != 0 {
-                    let _ = self.bpf_ops.delete_mac_rule(rule_id, direction);
-                }
-                if let Err(e) = self.bpf_ops.clear_rule_stats(rule_id, direction) {
-                    warn!("Failed to clear rule {} stats on delete: {:#}", rule_id, e);
-                }
-                // Drop the persisted copy so the rule does not reappear
-                // after a restart.
-                if let Err(e) = self.state_store.delete_rule(rule_id) {
-                    warn!("state_store: failed to remove rule {}: {:#}", rule_id, e);
-                }
-                // Remove from managed registry if present and cancel timer.
-                self.rule_registry.remove(rule_id);
-                self.send_timer_remove(rule_id);
-                self.invalidate_flow_verdicts(direction);
-                self.emit_rule_event("deleted", rule_id, direction, None);
-                return Ok(OperationResult::success(format!(
-                    "Deleted rule {}",
-                    rule_id
-                )));
-            }
+        self.forget_rule(rule_id);
+        if installed {
+            self.invalidate_flow_verdicts(direction);
         }
-
-        // The rule might be in the registry but currently inactive (not in BPF maps).
-        if self.rule_registry.remove(rule_id).is_some() {
-            self.send_timer_remove(rule_id);
-            if let Err(e) = self.state_store.delete_rule(rule_id) {
-                warn!("state_store: failed to remove rule {}: {:#}", rule_id, e);
-            }
-            self.emit_rule_event("deleted", rule_id, direction, None);
-            return Ok(OperationResult::success(format!(
-                "Deleted rule {}",
-                rule_id
-            )));
-        }
-
-        Err(anyhow!("Rule {} not found", rule_id))
+        self.emit_rule_event("deleted", rule_id, direction, None);
+        Ok(OperationResult::success(format!(
+            "Deleted rule {}",
+            rule_id
+        )))
     }
 
     /// Flush all rules scoped to a single interface+direction.
     pub fn flush_rules(&mut self, ifindex: u32, direction: Direction) -> Result<OperationResult> {
         self.ensure_direction_loaded(direction)?;
 
-        let v4_rules: Vec<_> = self
-            .bpf_ops
-            .list_policy_rules_v4(direction)?
-            .into_iter()
-            .filter(|(src_key, _, _)| src_key.ifindex == ifindex)
-            .collect();
-        let v6_rules: Vec<_> = self
-            .bpf_ops
-            .list_policy_rules_v6(direction)?
-            .into_iter()
-            .filter(|(src_key, _, _)| src_key.ifindex == ifindex)
-            .collect();
-
-        let count = v4_rules.len() + v6_rules.len();
-
-        for (src_key, dst_key, rule) in v4_rules {
-            let rule_id = rule.rule_id;
-            let _ = self
-                .bpf_ops
-                .delete_policy_rule_v4(&src_key, &dst_key, rule_id, direction);
-            if rule.sni_match_type != crate::types::SNI_MATCH_NONE {
-                let _ = self.bpf_ops.delete_sni_rule(rule_id, direction);
+        // By ID, as a rule for any address is in both lists.
+        let mut rules: BTreeMap<u64, LpmRuleLists> = BTreeMap::new();
+        for entry in self.bpf_ops.list_policy_rules_v4(direction)? {
+            if entry.0.ifindex == ifindex {
+                rules.entry(entry.2.rule_id).or_default().0.push(entry);
             }
-            if rule.mac_match_flags != 0 {
-                let _ = self.bpf_ops.delete_mac_rule(rule_id, direction);
-            }
-            if let Err(e) = self.bpf_ops.clear_rule_stats(rule_id, direction) {
-                warn!("Failed to clear rule {} stats on flush: {:#}", rule_id, e);
-            }
-            self.rule_registry.remove(rule_id);
-            self.send_timer_remove(rule_id);
-            if let Err(e) = self.state_store.delete_rule(rule_id) {
-                warn!("state_store: failed to remove rule {}: {:#}", rule_id, e);
-            }
-            self.emit_rule_event("deleted", rule_id, direction, Some("flush".into()));
         }
-        for (src_key, dst_key, rule) in v6_rules {
-            let rule_id = rule.rule_id;
-            let _ = self
-                .bpf_ops
-                .delete_policy_rule_v6(&src_key, &dst_key, rule_id, direction);
-            if rule.sni_match_type != crate::types::SNI_MATCH_NONE {
-                let _ = self.bpf_ops.delete_sni_rule(rule_id, direction);
+        for entry in self.bpf_ops.list_policy_rules_v6(direction)? {
+            if entry.0.ifindex == ifindex {
+                rules.entry(entry.2.rule_id).or_default().1.push(entry);
             }
-            if rule.mac_match_flags != 0 {
-                let _ = self.bpf_ops.delete_mac_rule(rule_id, direction);
+        }
+        // Scheduled rules outside their window are not installed.
+        for managed in self.rule_registry.list() {
+            if managed.direction == direction && managed.params.ifindex == ifindex {
+                rules.entry(managed.rule_id).or_default();
             }
-            if let Err(e) = self.bpf_ops.clear_rule_stats(rule_id, direction) {
-                warn!("Failed to clear rule {} stats on flush: {:#}", rule_id, e);
+        }
+
+        let count = rules.len();
+        for (rule_id, copies) in rules {
+            if let Err(e) = self.delete_rule_copies(rule_id, &copies, direction) {
+                warn!("Failed to remove rule {} on flush: {:#}", rule_id, e);
             }
-            self.rule_registry.remove(rule_id);
-            self.send_timer_remove(rule_id);
-            if let Err(e) = self.state_store.delete_rule(rule_id) {
-                warn!("state_store: failed to remove rule {}: {:#}", rule_id, e);
-            }
+            self.forget_rule(rule_id);
             self.emit_rule_event("deleted", rule_id, direction, Some("flush".into()));
         }
 
@@ -2476,32 +2462,87 @@ pub fn load_flow_export_config() -> Option<FlowExportConfig> {
     serde_json::from_str(&data).ok()
 }
 
-/// Source and destination networks of a rule, with the defaults `add_rule`
-/// applies: any source, and any destination of the source's family (an
-/// omitted source takes the destination's family).
-fn parse_rule_nets(params: &AddRuleParams) -> Result<(ipnetwork::IpNetwork, ipnetwork::IpNetwork)> {
-    let src_str = params.src.as_deref().unwrap_or("0.0.0.0/0");
-    let src_net: ipnetwork::IpNetwork = src_str
-        .parse()
-        .map_err(|e| anyhow!("Invalid source CIDR: {}", e))?;
+/// Shown for, and accepted as, the source and destination of a rule that applies
+/// to every address, IPv4 and IPv6.
+pub const ANY_ADDRESS: &str = "any";
 
-    let dst_str = params.dst.as_deref().unwrap_or_else(|| {
-        if src_net.is_ipv6() {
-            "::/0"
-        } else {
-            "0.0.0.0/0"
+/// An address filter as given: `None` if it was omitted or is `any`.
+fn given_address(address: &Option<String>) -> Option<&str> {
+    address
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.eq_ignore_ascii_case(ANY_ADDRESS))
+}
+
+/// Source and destination networks of a rule, one pair per address family it
+/// applies to.
+///
+/// A rule with neither address applies to IPv4 and IPv6, except that ICMP is
+/// IPv4 only and ICMPv6 is IPv6 only: a rule that drops `icmp` must not cut off
+/// IPv6, which can't work without ICMPv6 neighbour discovery.  With one address
+/// given, the other is any address of the same family.
+fn parse_rule_nets(
+    params: &AddRuleParams,
+) -> Result<Vec<(ipnetwork::IpNetwork, ipnetwork::IpNetwork)>> {
+    let any_v4: ipnetwork::IpNetwork = "0.0.0.0/0".parse().expect("valid network");
+    let any_v6: ipnetwork::IpNetwork = "::/0".parse().expect("valid network");
+    let any_like = |n: &ipnetwork::IpNetwork| if n.is_ipv6() { any_v6 } else { any_v4 };
+    let parse = |address: Option<&str>, what: &str| {
+        address
+            .map(|a| {
+                a.parse::<ipnetwork::IpNetwork>()
+                    .map_err(|e| anyhow!("Invalid {} CIDR: {}", what, e))
+            })
+            .transpose()
+    };
+
+    let src = parse(given_address(&params.src), "source")?;
+    let dst = parse(given_address(&params.dst), "destination")?;
+    Ok(match (src, dst) {
+        (Some(s), Some(d)) => vec![(s, d)],
+        (Some(s), None) => vec![(s, any_like(&s))],
+        (None, Some(d)) => vec![(any_like(&d), d)],
+        (None, None) => {
+            let protocol: Protocol = params.protocol.as_str().try_into()?;
+            match *protocol as u32 {
+                p if p == IPPROTO_ICMP as u32 => vec![(any_v4, any_v4)],
+                p if p == IPPROTO_ICMPV6 as u32 => vec![(any_v6, any_v6)],
+                _ => vec![(any_v4, any_v4), (any_v6, any_v6)],
+            }
         }
-    });
-    let dst_net: ipnetwork::IpNetwork = dst_str
-        .parse()
-        .map_err(|e| anyhow!("Invalid destination CIDR: {}", e))?;
+    })
+}
 
-    if params.src.is_none() && dst_net.is_ipv6() {
-        let src_net: ipnetwork::IpNetwork =
-            "::/0".parse().expect("Failed to parse default IPv6 source");
-        return Ok((src_net, dst_net));
+/// The source and destination to show for a rule: [`ANY_ADDRESS`] for a rule
+/// that applies to every IPv4 and IPv6 address, else prefixes.
+pub fn rule_addresses(params: &AddRuleParams) -> (String, String) {
+    match parse_rule_nets(params).as_deref() {
+        Ok([(src, dst)]) => (src.to_string(), dst.to_string()),
+        _ => (ANY_ADDRESS.to_string(), ANY_ADDRESS.to_string()),
     }
-    Ok((src_net, dst_net))
+}
+
+/// Whether an installed rule is the IPv4 or IPv6 copy of a rule for any address,
+/// going by the prefix lengths of its keys.
+fn is_any_prefix(src_prefixlen: u32, dst_prefixlen: u32) -> bool {
+    src_prefixlen == 0 && dst_prefixlen == 0
+}
+
+/// IDs of the rules that are installed for every IPv4 and every IPv6 address.
+pub fn any_address_rule_ids(
+    v4: &[(SrcLpmKeyV4, LpmKeyV4, L4Rule)],
+    v6: &[(SrcLpmKeyV6, LpmKeyV6, L4Rule)],
+) -> HashSet<u64> {
+    let v4_ids: HashSet<u64> = v4
+        .iter()
+        .filter(|(s, d, _)| is_any_prefix(s.addr_prefixlen() as u32, d.prefixlen))
+        .map(|(_, _, r)| r.rule_id)
+        .collect();
+    v6.iter()
+        .filter(|(s, d, _)| is_any_prefix(s.addr_prefixlen() as u32, d.prefixlen))
+        .map(|(_, _, r)| r.rule_id)
+        .filter(|id| v4_ids.contains(id))
+        .collect()
 }
 
 /// A rule's network/protocol/SNI match criteria, normalized the way
@@ -2517,19 +2558,18 @@ struct RuleMatch {
     sni: Option<(u8, String)>,
 }
 
-/// Parse and validate the match criteria of `params`.
-fn parse_rule_match(params: &AddRuleParams) -> Result<RuleMatch> {
+/// Parse and validate the match criteria of `params`, one entry per address
+/// family the rule applies to.
+fn parse_rule_match(params: &AddRuleParams) -> Result<Vec<RuleMatch>> {
     let protocol: Protocol = params.protocol.as_str().try_into()?;
-    let (src_net, dst_net) = parse_rule_nets(params)?;
+    let nets = parse_rule_nets(params)?;
+    if nets.iter().any(|(src, dst)| src.is_ipv6() != dst.is_ipv6()) {
+        return Err(anyhow!(
+            "Source and destination must be the same IP version"
+        ));
+    }
     let normalize = |n: ipnetwork::IpNetwork| {
         ipnetwork::IpNetwork::new(n.network(), n.prefix()).expect("prefix already valid")
-    };
-
-    // Auto-convert ICMP to ICMPv6 for IPv6 rules
-    let protocol = if src_net.is_ipv6() && *protocol == IPPROTO_ICMP as u8 {
-        IPPROTO_ICMPV6 as u8
-    } else {
-        *protocol
     };
 
     // Validate and parse SNI pattern
@@ -2561,12 +2601,20 @@ fn parse_rule_match(params: &AddRuleParams) -> Result<RuleMatch> {
         None
     };
 
-    Ok(RuleMatch {
-        src_net: normalize(src_net),
-        dst_net: normalize(dst_net),
-        protocol,
-        sni,
-    })
+    Ok(nets
+        .into_iter()
+        .map(|(src_net, dst_net)| RuleMatch {
+            src_net: normalize(src_net),
+            dst_net: normalize(dst_net),
+            // Auto-convert ICMP to ICMPv6 for IPv6 rules
+            protocol: if src_net.is_ipv6() && *protocol == IPPROTO_ICMP as u8 {
+                IPPROTO_ICMPV6 as u8
+            } else {
+                *protocol
+            },
+            sni: sni.clone(),
+        })
+        .collect())
 }
 
 // -----------------------------------------------------------------------------
@@ -4000,6 +4048,7 @@ mod tests {
                 .times(1)
                 .return_once(move |_| Ok(vec![(key, LpmKeyV4::any(), entry)]));
 
+            mock.expect_list_policy_rules_v6().returning(|_| Ok(vec![]));
             mock.expect_delete_policy_rule_v4()
                 .times(1)
                 .returning(|_, _, _, _| Ok(()));
@@ -4036,6 +4085,7 @@ mod tests {
             mock.expect_list_policy_rules_v4()
                 .times(1)
                 .return_once(move |_| Ok(vec![(key, LpmKeyV4::any(), entry)]));
+            mock.expect_list_policy_rules_v6().returning(|_| Ok(vec![]));
             mock.expect_delete_policy_rule_v4()
                 .times(1)
                 .returning(|_, _, _, _| Ok(()));
@@ -4095,6 +4145,7 @@ mod tests {
                 .withf(|dir| *dir == Direction::Egress)
                 .return_once(move |_| Ok(vec![(key, LpmKeyV4::any(), entry)]));
 
+            mock.expect_list_policy_rules_v6().returning(|_| Ok(vec![]));
             mock.expect_delete_policy_rule_v4()
                 .times(1)
                 .withf(|_, _, _, dir| *dir == Direction::Egress)
@@ -4801,7 +4852,9 @@ mod tests {
             // window opens; it must not collide with its registry entry.
             let mut service = dup_inactive_mock(1);
             register_inactive_scheduled(&mut service, dup_test_params(111));
-            service.add_rule_inner(dup_test_params(111)).unwrap();
+            service
+                .add_rule_inner(dup_test_params(111), RuleOrigin::New)
+                .unwrap();
         }
 
         #[test]
@@ -5512,7 +5565,7 @@ mod tests {
                 ifindex: 0,
                 direction: Direction::Ingress,
                 id: None,
-                src: None,
+                src: Some("10.0.0.0/8".to_string()),
                 dst: None,
                 sport: 0,
                 dport: 0,
@@ -6129,5 +6182,294 @@ mod tests {
             assert!(!is_internal_interface("pe-inspect"));
             assert!(!is_internal_interface("lo"));
         }
+    }
+
+    // ── Rules for any address: installed for IPv4 and IPv6 ──────────────────
+
+    mod any_address {
+        use super::*;
+        use crate::server::state_store::{InMemoryStateStore, StateStore};
+        use std::sync::{Arc, Mutex};
+
+        /// The rule maps, kept by the mock.
+        #[derive(Default)]
+        struct Maps {
+            v4: Vec<(SrcLpmKeyV4, LpmKeyV4, L4Rule)>,
+            v6: Vec<(SrcLpmKeyV6, LpmKeyV6, L4Rule)>,
+            /// Fail to add IPv6 rules, as when a map entry is full.
+            v6_full: bool,
+            stats_cleared: Vec<u64>,
+        }
+
+        impl Maps {
+            fn ids(&self) -> (Vec<u64>, Vec<u64>) {
+                (
+                    self.v4.iter().map(|(_, _, r)| r.rule_id).collect(),
+                    self.v6.iter().map(|(_, _, r)| r.rule_id).collect(),
+                )
+            }
+        }
+
+        fn service_with(store: InMemoryStateStore) -> (PolicyService, Arc<Mutex<Maps>>) {
+            let maps = Arc::new(Mutex::new(Maps::default()));
+            let mut mock = create_mock_with_loaded_programs();
+            mock.expect_get_attached_interfaces()
+                .returning(|| vec![ingress_attachment("eth0")]);
+            mock.expect_finish_takeover().return_const(());
+            let m = maps.clone();
+            mock.expect_list_policy_rules_v4()
+                .returning(move |_| Ok(m.lock().unwrap().v4.clone()));
+            let m = maps.clone();
+            mock.expect_list_policy_rules_v6()
+                .returning(move |_| Ok(m.lock().unwrap().v6.clone()));
+            let m = maps.clone();
+            mock.expect_add_policy_rule_v4()
+                .returning(move |s, d, r, _| {
+                    m.lock().unwrap().v4.push((*s, *d, *r));
+                    Ok(())
+                });
+            let m = maps.clone();
+            mock.expect_add_policy_rule_v6()
+                .returning(move |s, d, r, _| {
+                    let mut m = m.lock().unwrap();
+                    if m.v6_full {
+                        anyhow::bail!("Too many L4 rules for dst prefix");
+                    }
+                    m.v6.push((*s, *d, *r));
+                    Ok(())
+                });
+            let m = maps.clone();
+            mock.expect_delete_policy_rule_v4()
+                .returning(move |_, _, id, _| {
+                    m.lock().unwrap().v4.retain(|(_, _, r)| r.rule_id != id);
+                    Ok(())
+                });
+            let m = maps.clone();
+            mock.expect_delete_policy_rule_v6()
+                .returning(move |_, _, id, _| {
+                    m.lock().unwrap().v6.retain(|(_, _, r)| r.rule_id != id);
+                    Ok(())
+                });
+            let m = maps.clone();
+            mock.expect_clear_rule_stats().returning(move |id, _| {
+                m.lock().unwrap().stats_cleared.push(id);
+                Ok(())
+            });
+            let service =
+                PolicyService::new_with_state(Box::new(mock), Box::new(store), true, true);
+            (service, maps)
+        }
+
+        fn service() -> (PolicyService, Arc<Mutex<Maps>>) {
+            service_with(InMemoryStateStore::new())
+        }
+
+        fn rule(id: u64, address: Option<&str>, protocol: &str) -> AddRuleParams {
+            AddRuleParams {
+                direction: Direction::Ingress,
+                ifindex: 1,
+                id: Some(id),
+                src: address.map(str::to_string),
+                dst: None,
+                sport: 0,
+                dport: 0,
+                protocol: protocol.to_string(),
+                actions: vec![(PolicyAction::Drop, 0, ActionParams::None)],
+                sni: None,
+                quic_version: 0,
+                src_mac: None,
+                dst_mac: None,
+                expires_after_secs: None,
+                schedule: None,
+            }
+        }
+
+        fn delete(service: &mut PolicyService, id: u64) -> Result<OperationResult> {
+            service.delete_rule(DeleteRuleParams {
+                direction: Direction::Ingress,
+                id,
+            })
+        }
+
+        #[test]
+        fn installed_for_both_families() {
+            for address in [None, Some("any"), Some("ANY")] {
+                let (mut service, maps) = service();
+                service.add_rule(rule(1, address, "tcp")).unwrap();
+                let m = maps.lock().unwrap();
+                assert_eq!(m.ids(), (vec![1], vec![1]), "{:?}", address);
+                assert_eq!(m.v4[0].0.addr_prefixlen(), 0);
+                assert_eq!(m.v6[0].0.addr_prefixlen(), 0);
+                assert_eq!(any_address_rule_ids(&m.v4, &m.v6), HashSet::from([1]));
+            }
+        }
+
+        #[test]
+        fn one_address_or_an_icmp_protocol_decides_the_family() {
+            for (address, protocol, expected) in [
+                (Some("0.0.0.0/0"), "tcp", (vec![1], vec![])),
+                (Some("::/0"), "tcp", (vec![], vec![1])),
+                (Some("2001:db8::/32"), "tcp", (vec![], vec![1])),
+                (None, "icmp", (vec![1], vec![])),
+                (None, "icmpv6", (vec![], vec![1])),
+            ] {
+                let (mut service, maps) = service();
+                service.add_rule(rule(1, address, protocol)).unwrap();
+                let m = maps.lock().unwrap();
+                assert_eq!(m.ids(), expected, "{:?} {}", address, protocol);
+                assert!(any_address_rule_ids(&m.v4, &m.v6).is_empty());
+            }
+        }
+
+        #[test]
+        fn delete_removes_both_copies_and_reports_once() {
+            let (mut service, maps) = service();
+            let (tx, mut rx) = broadcast::channel(8);
+            service.add_rule(rule(1, None, "tcp")).unwrap();
+            service = service.with_rule_event_sender(tx);
+            delete(&mut service, 1).unwrap();
+            assert_eq!(maps.lock().unwrap().ids(), (vec![], vec![]));
+            assert_eq!(maps.lock().unwrap().stats_cleared, vec![1]);
+            assert_eq!(rx.try_recv().unwrap().event_type, "deleted");
+            assert!(rx.try_recv().is_err(), "deleted event sent twice");
+            assert!(service
+                .state_store_for_test()
+                .load_rules()
+                .unwrap()
+                .is_empty());
+            assert!(delete(&mut service, 1).is_err());
+        }
+
+        #[test]
+        fn flush_counts_a_rule_once() {
+            let (mut service, maps) = service();
+            service.add_rule(rule(1, None, "tcp")).unwrap();
+            service.add_rule(rule(2, Some("::/0"), "udp")).unwrap();
+            let result = service.flush_rules(1, Direction::Ingress).unwrap();
+            assert!(result.message.contains("Flushed 2 "), "{}", result.message);
+            assert_eq!(maps.lock().unwrap().ids(), (vec![], vec![]));
+        }
+
+        /// The way to cover IPv6 before was a second rule for `::/0`.  Nodes
+        /// that have such a pair must keep both, whichever comes first.
+        #[test]
+        fn coexists_with_the_same_rule_for_one_family() {
+            for family in ["0.0.0.0/0", "::/0"] {
+                for order in [[None, Some(family)], [Some(family), None]] {
+                    let (mut service, _) = service();
+                    service.add_rule(rule(1, order[0], "tcp")).unwrap();
+                    service.add_rule(rule(2, order[1], "tcp")).unwrap();
+                    for address in [None, Some(family)] {
+                        let e = service.add_rule(rule(3, address, "tcp")).unwrap_err();
+                        assert!(e.to_string().contains("identical match criteria"), "{e}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn new_rule_is_rejected_whole_if_one_family_fails() {
+            let (mut service, maps) = service();
+            maps.lock().unwrap().v6_full = true;
+            let e = service.add_rule(rule(1, None, "tcp")).unwrap_err();
+            assert!(format!("{e:#}").contains("IPv6"), "{e:#}");
+            assert_eq!(maps.lock().unwrap().ids(), (vec![], vec![]));
+            assert!(service
+                .state_store_for_test()
+                .load_rules()
+                .unwrap()
+                .is_empty());
+        }
+
+        /// Saved by a version that installed it for IPv4 only: IPv4 protection
+        /// must not be lost because the IPv6 copy doesn't fit.
+        #[test]
+        fn saved_rule_is_kept_for_the_family_that_works() {
+            let store = InMemoryStateStore::new();
+            store.save_rule(1, &rule(1, None, "tcp")).unwrap();
+            let (mut service, maps) = service_with(store);
+            maps.lock().unwrap().v6_full = true;
+            service.restore_from_store().unwrap();
+            assert_eq!(maps.lock().unwrap().ids(), (vec![1], vec![]));
+            assert_eq!(
+                service.state_store_for_test().load_rules().unwrap().len(),
+                1
+            );
+        }
+
+        #[test]
+        fn shown_addresses() {
+            let show = |address, protocol| rule_addresses(&rule(1, address, protocol));
+            let pair = |s: &str, d: &str| (s.to_string(), d.to_string());
+            assert_eq!(show(None, "tcp"), pair("any", "any"));
+            assert_eq!(show(None, "icmp"), pair("0.0.0.0/0", "0.0.0.0/0"));
+            assert_eq!(
+                show(Some("2001:db8::/32"), "tcp"),
+                pair("2001:db8::/32", "::/0")
+            );
+        }
+    }
+
+    /// A scheduled rule outside its window is not in the maps, but must stay
+    /// saved, or a restart would lose it.
+    #[test]
+    fn deactivated_scheduled_rule_stays_saved() {
+        let mut mock = create_mock_with_loaded_programs();
+        mock.expect_get_attached_interfaces()
+            .returning(|| vec![ingress_attachment("eth0")]);
+        mock.expect_add_policy_rule_v4()
+            .returning(|_, _, _, _| Ok(()));
+        let key = SrcLpmKeyV4::new(1, Ipv4Addr::new(10, 0, 0, 0), 8);
+        let installed = L4Rule {
+            rule_id: 9,
+            ..L4Rule::default()
+        };
+        mock.expect_list_policy_rules_v4()
+            .returning(move |_| Ok(vec![(key, LpmKeyV4::any(), installed)]));
+        mock.expect_list_policy_rules_v6().returning(|_| Ok(vec![]));
+        mock.expect_delete_policy_rule_v4()
+            .times(1)
+            .returning(|_, _, _, _| Ok(()));
+        mock.expect_clear_rule_stats().returning(|_, _| Ok(()));
+
+        let point = |minute| WeeklyTimePointParams {
+            day_of_week: 0,
+            hour: 3,
+            minute,
+        };
+        // A Monday, outside the Sunday window
+        let now = DateTime::parse_from_rfc3339("2026-12-28T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut service =
+            PolicyService::new(Box::new(mock)).with_clock(Box::new(MockClock { now }));
+        service
+            .add_rule(AddRuleParams {
+                direction: Direction::Ingress,
+                ifindex: 1,
+                id: Some(9),
+                src: Some("10.0.0.0/8".to_string()),
+                dst: None,
+                sport: 0,
+                dport: 0,
+                protocol: "any".to_string(),
+                actions: vec![(PolicyAction::Drop, 0, ActionParams::None)],
+                sni: None,
+                quic_version: 0,
+                src_mac: None,
+                dst_mac: None,
+                expires_after_secs: None,
+                schedule: Some(RuleScheduleParams {
+                    windows: vec![WeeklyWindowParams {
+                        start: point(0),
+                        end: point(30),
+                    }],
+                    timezone: "UTC".to_string(),
+                }),
+            })
+            .unwrap();
+        assert_eq!(service.list_managed_rules()[0].state, RuleState::Inactive);
+        let saved = service.state_store_for_test().load_rules().unwrap();
+        assert_eq!(saved.iter().map(|r| r.id).collect::<Vec<_>>(), vec![9]);
     }
 }

@@ -248,7 +248,7 @@ impl BpfManager {
         let xdp_builder = XdpPolicySkelBuilder::default();
         let xdp_obj_storage: &'static mut MaybeUninit<libbpf_rs::OpenObject> =
             Box::leak(Box::new(MaybeUninit::uninit()));
-        let mut xdp_open = xdp_builder
+        let xdp_open = xdp_builder
             .open(xdp_obj_storage)
             .context("Failed to open XDP skeleton")?;
 
@@ -381,10 +381,12 @@ impl BpfManager {
         let tc_builder = TcPolicySkelBuilder::default();
         let tc_obj_storage: &'static mut MaybeUninit<libbpf_rs::OpenObject> =
             Box::leak(Box::new(MaybeUninit::uninit()));
-        let mut tc_open = tc_builder
+        let tc_open = tc_builder
             .open(tc_obj_storage)
             .context("Failed to open TC skeleton")?;
 
+        #[cfg(feature = "suricata")]
+        let mut tc_open = tc_open;
         #[cfg(feature = "suricata")]
         Self::share_xdp_maps_with_tc(&mut tc_open)?;
 

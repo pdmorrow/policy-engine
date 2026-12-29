@@ -35,8 +35,8 @@ constraints.
 
 | Field | Type | Wildcard | Notes |
 |-------|------|----------|-------|
-| `src` | Source IPv4/IPv6 CIDR prefix (LPM) | `0.0.0.0/0` or omit | Level-1 LPM key |
-| `dst` | Destination IPv4/IPv6 CIDR prefix (LPM) | `0.0.0.0/0` or omit | Level-2 LPM key |
+| `src` | Source IPv4/IPv6 CIDR prefix (LPM) | omit or `any` | Level-1 LPM key; see [Any address](#any-address) |
+| `dst` | Destination IPv4/IPv6 CIDR prefix (LPM) | omit or `any` | Level-2 LPM key; see [Any address](#any-address) |
 | `sport` | Source port | `0` or omit | |
 | `dport` | Destination port | `0` or omit | |
 | `protocol` | `tcp` / `udp` / `icmp` / `icmpv6` / `any` | `any` | |
@@ -48,6 +48,24 @@ constraints.
 All fields compose orthogonally — e.g. a rule may constrain source prefix,
 destination port, SNI, and source MAC simultaneously, and **all** specified
 fields must match for the rule to fire.
+
+### Any address
+
+A rule with neither `src` nor `dst` applies to **IPv4 and IPv6**. Rule lists show both
+as `any`. Three cases are narrower:
+
+- **One address given:** the other one is any address of the same IP version.
+- **`0.0.0.0/0` or `::/0`:** IPv4 only or IPv6 only.
+- **Protocol `icmp` or `icmpv6`:** IPv4 only or IPv6 only. A rule that drops `icmp`
+  therefore doesn't break IPv6, which needs ICMPv6 to find its neighbours. A rule that
+  drops protocol `any` for any address does block that too.
+
+Such a rule is stored once in the IPv4 maps and once in the IPv6 maps, under the same rule
+ID and with shared counters. It can exist next to an otherwise identical rule for
+`0.0.0.0/0` or `::/0`.
+
+Earlier builds applied a rule without addresses to IPv4 only. Such saved rules, including
+`pass` rules, cover IPv6 as well once the engine is upgraded.
 
 ---
 
@@ -401,20 +419,20 @@ VLAN tags, so MAC matching is correct for both tagged and untagged frames.
   not supported. The sidecar map value reserves bytes for a future
   prefix-length field.
 - **IP LPM required** — a pure L2 MAC rule still needs an IP LPM entry to be
-  reached. Use `src: "0.0.0.0/0"` / `dst: "0.0.0.0/0"` when MAC is the only
-  criterion.
+  reached. Leave out `src` and `dst` when MAC is the only criterion; the rule
+  then covers IPv4 and IPv6.
 
 ### Configuration
 
 ```bash
 # Drop all inbound traffic from a specific MAC
 policy-client rule add --direction ingress \
-    --src 0.0.0.0/0 --action drop:0 \
+    --action drop:0 \
     --src-mac aa:bb:cc:dd:ee:ff
 
 # Drop outbound traffic to a specific destination MAC
 policy-client rule add --direction egress \
-    --src 0.0.0.0/0 --action drop:0 \
+    --action drop:0 \
     --dst-mac 11:22:33:44:55:66
 
 # Combine src and dst — both must match
@@ -428,7 +446,6 @@ policy-client rule add --direction ingress \
 mutation {
   addRule(input: {
     direction: INGRESS
-    src: "0.0.0.0/0"
     protocol: "any"
     actions: [{ action: DROP, priority: 0 }]
     srcMac: "aa:bb:cc:dd:ee:ff"
@@ -906,7 +923,7 @@ policy-client rule add --direction ingress \
 
 # Wrap-around window: Saturday 23:00 through Sunday 01:00 UTC
 policy-client rule add --direction ingress \
-    --src 0.0.0.0/0 --action drop:0 \
+    --action drop:0 \
     --schedule-window 6:23:00-0:01:00
 ```
 

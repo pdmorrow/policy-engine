@@ -476,8 +476,8 @@ impl LocalPolicyClient for SpawnBlockingLocalClient {
             let input = policy_engine_dev::AddRuleInput {
                 interface: r.interface.clone(),
                 direction: dir,
-                src: Some(r.src_prefix.clone()),
-                dst: Some(r.dst_prefix.clone()),
+                src: crate::rule_address(&r.src_prefix),
+                dst: crate::rule_address(&r.dst_prefix),
                 sport: r.sport,
                 dport: r.dport,
                 protocol: format!("{:?}", r.protocol).to_lowercase(),
