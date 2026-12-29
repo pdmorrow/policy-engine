@@ -656,7 +656,7 @@
             "uid": "pe-prometheus"
           },
           "expr": "sum by (ethertype_name, ethertype) (rate(policy_engine_ethertype_packets_total{direction=\"ingress\",hostname=~\"$hostname\"}[1m]))",
-          "legendFormat": "{{ethertype_name}} (0x{{ethertype}})"
+          "legendFormat": "{{ethertype_name}} ({{ethertype}})"
         }
       ]
     },
@@ -681,7 +681,7 @@
             "uid": "pe-prometheus"
           },
           "expr": "sum by (ethertype_name, ethertype) (rate(policy_engine_ethertype_packets_total{direction=\"egress\",hostname=~\"$hostname\"}[1m]))",
-          "legendFormat": "{{ethertype_name}} (0x{{ethertype}})"
+          "legendFormat": "{{ethertype_name}} ({{ethertype}})"
         }
       ]
     },
