@@ -15,6 +15,7 @@ Run with:
   netsim destroy tests/fleet_ips_ids/fleet_ips_ids.yaml
 """
 
+import base64
 import hashlib
 import logging
 import time
@@ -29,8 +30,9 @@ _POLL = 2
 
 
 def _read_remote_file(node, path):
-    out = node.ssh_command(f"sudo cat {path} 2>/dev/null || true", timeout=10)
-    return out
+    # base64, as ssh_command strips a trailing newline
+    out = node.ssh_command(f"sudo base64 {path} 2>/dev/null || true", timeout=10)
+    return base64.b64decode(out).decode()
 
 
 def _file_exists(node, path):
