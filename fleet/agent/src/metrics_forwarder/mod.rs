@@ -10,6 +10,7 @@ use std::{
 };
 use tokio::sync::{mpsc, Notify};
 
+use crate::local_engine::LocalEngine;
 use policy_controller_proto::controller::{
     agent_message::Payload as AgentPayload, AgentMessage, MetricsUpdate,
 };
@@ -35,12 +36,11 @@ pub const MIN_METRICS_INTERVAL_SECS: u64 = 1;
 ///
 /// Runs until `tx` is closed (stream disconnected).
 pub async fn run(
-    base_url: String,
+    engine: LocalEngine,
     interval_secs: Arc<AtomicU64>,
     trigger: Arc<Notify>,
     tx: mpsc::Sender<AgentMessage>,
 ) {
-    let url = format!("{}/metrics", base_url.trim_end_matches('/'));
     let client = match reqwest::ClientBuilder::new()
         .timeout(Duration::from_secs(10))
         .build()
@@ -67,7 +67,7 @@ pub async fn run(
             break;
         }
 
-        match fetch_metrics(&client, &url).await {
+        match fetch_metrics(&client, &engine).await {
             Ok(mut body) => {
                 // Append the agent's own process-local metrics (renewal
                 // counter/gauge, etc.) to the engine-scraped body. Both
@@ -101,8 +101,13 @@ pub async fn run(
     }
 }
 
-async fn fetch_metrics(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
-    let resp = client.get(url).send().await?;
+async fn fetch_metrics(client: &reqwest::Client, engine: &LocalEngine) -> anyhow::Result<Vec<u8>> {
+    // Without the status check, the body of a 401 would go out as metrics.
+    let resp = engine
+        .get(client, "/metrics")
+        .send()
+        .await?
+        .error_for_status()?;
     Ok(resp.bytes().await?.to_vec())
 }
 
@@ -113,43 +118,9 @@ pub fn current_ns() -> u64 {
         .as_nanos() as u64
 }
 
-/// Derive the base URL (no path) from a GraphQL URL.
-/// `"http://127.0.0.1:8080/graphql"` → `"http://127.0.0.1:8080"`
-pub fn base_url_from_graphql(graphql_url: &str) -> String {
-    let trimmed = graphql_url.trim_end_matches('/');
-    trimmed
-        .strip_suffix("/graphql")
-        .unwrap_or(trimmed)
-        .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_base_url_strips_graphql() {
-        assert_eq!(
-            base_url_from_graphql("http://127.0.0.1:8080/graphql"),
-            "http://127.0.0.1:8080"
-        );
-    }
-
-    #[test]
-    fn test_base_url_no_path() {
-        assert_eq!(
-            base_url_from_graphql("http://127.0.0.1:8080"),
-            "http://127.0.0.1:8080"
-        );
-    }
-
-    #[test]
-    fn test_base_url_trailing_slash() {
-        assert_eq!(
-            base_url_from_graphql("http://127.0.0.1:8080/graphql/"),
-            "http://127.0.0.1:8080"
-        );
-    }
 
     #[test]
     fn test_current_ns_nonzero() {

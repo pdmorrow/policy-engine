@@ -150,10 +150,9 @@ plain `docker run`, the engine listens on `127.0.0.1:8080` unless this file or t
 say otherwise.
 
 See the main README and `docs/tls.md` for TLS options. To require an API token, set the
-`POLICY_ENGINE_API_TOKEN` environment variable. **`policy-node-agent` cannot send a
-token**, so setting one stops the agent from managing the engine. Without a token, anyone
-who can reach the port can change the rules: on nodes that run the agent, listen on
-`127.0.0.1` or firewall the port.
+`POLICY_ENGINE_API_TOKEN` environment variable. `policy-node-agent` needs the same token in
+the same variable; the compose file passes it to both. **Without a token, anyone who can
+reach the port can change the rules**: set one, listen on `127.0.0.1`, or firewall the port.
 
 ### policy-node-agent — `/etc/policy-node-agent/config.toml`
 
@@ -221,11 +220,15 @@ POLICY_ENGINE_BIND_ADDR=127.0.0.1 docker compose -f docker/docker-compose.node.y
 
 If you change the port, change `local_server_url` in the agent's config to match.
 
-To run the engine on its own with an API token (the agent does not support one):
+To require an API token, put it in `docker/.env`, which compose reads automatically. Both
+the engine and the agent get it:
 
 ```bash
-POLICY_ENGINE_API_TOKEN=<token> docker compose -f docker/docker-compose.node.yml up -d policy-engine
+(umask 077; echo "POLICY_ENGINE_API_TOKEN=$(openssl rand -hex 32)" > docker/.env)
+docker compose -f docker/docker-compose.node.yml up -d
 ```
+
+With plain `docker run`, add `-e POLICY_ENGINE_API_TOKEN` to both commands below.
 
 ### Controller
 

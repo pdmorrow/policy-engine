@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
 
+use crate::local_engine::LocalEngine;
 use policy_controller_proto::controller::DeltaConfigPush;
 
 /// A single operation that undoes part of a previously-applied DeltaConfigPush.
@@ -151,20 +152,16 @@ pub trait LocalPolicyClient: Send + Sync {
 
 /// Wraps the blocking `policy-engine-dev` using `tokio::task::spawn_blocking`.
 pub struct SpawnBlockingLocalClient {
-    server_url: String,
+    engine: LocalEngine,
 }
 
 impl SpawnBlockingLocalClient {
-    pub fn new(server_url: String) -> Self {
-        Self { server_url }
+    pub fn new(engine: LocalEngine) -> Self {
+        Self { engine }
     }
 
     fn make_client(&self) -> policy_engine_dev::PolicyClient {
-        policy_engine_dev::PolicyClient::with_config(policy_engine_dev::ClientConfig {
-            server_url: self.server_url.clone(),
-            tls_ca_cert: None,
-            danger_accept_invalid_certs: false,
-        })
+        self.engine.graphql_client()
     }
 }
 

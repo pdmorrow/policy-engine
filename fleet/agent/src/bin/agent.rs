@@ -16,6 +16,7 @@ use policy_node_agent::{
         TonicEnrollmentRpc,
     },
     identity::select_identity,
+    local_engine::{LocalEngine, API_TOKEN_ENV},
     network_info::system::SystemNetworkInfo,
     system_info::real::RealSystemInfo,
 };
@@ -61,6 +62,21 @@ async fn main() -> Result<()> {
     let mut config = AgentConfig::load(&cli.config)?;
     if !config.controller_url.is_empty() {
         log::info!("Controller: {}", config.controller_url);
+    }
+
+    // ── Local policy-engine ───────────────────────────────────────────────────
+    let api_token = match std::env::var(API_TOKEN_ENV) {
+        Ok(token) => Some(token),
+        Err(std::env::VarError::NotPresent) => None,
+        // VarError's own message would print the token.
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("Invalid {API_TOKEN_ENV}: not valid UTF-8")
+        }
+    };
+    let local_engine = LocalEngine::new(config.local_server_url.clone(), api_token)
+        .with_context(|| format!("Invalid {API_TOKEN_ENV}"))?;
+    if local_engine.has_token() {
+        log::info!("Using an API token for the local policy-engine");
     }
 
     // ── Identity ────────────────────────────────────────────────────────────────
@@ -250,7 +266,7 @@ async fn main() -> Result<()> {
 
     // ── Config applier ─────────────────────────────────────────────────────────
     let applier = Arc::new(ConfigApplier::new(Arc::new(SpawnBlockingLocalClient::new(
-        config.local_server_url.clone(),
+        local_engine.clone(),
     ))));
 
     // ── Change detector ───────────────────────────────────────────────────────
@@ -303,7 +319,7 @@ async fn main() -> Result<()> {
             &creds,
             Arc::clone(&identity),
             Arc::clone(&applier),
-            config.local_server_url.clone(),
+            local_engine.clone(),
             Arc::clone(&net_info),
             Arc::clone(&sys_info),
             &config.interface_blocklist,
@@ -393,7 +409,7 @@ async fn run_management_stream(
     creds: &EnrolledCredentials,
     identity: Arc<dyn policy_node_agent::identity::NodeIdentity>,
     applier: Arc<ConfigApplier>,
-    local_server_graphql_url: String,
+    local_engine: LocalEngine,
     net_info: Arc<SystemNetworkInfo>,
     sys_info: Arc<RealSystemInfo>,
     interface_blocklist: &[String],
@@ -414,7 +430,7 @@ async fn run_management_stream(
         identity.as_ref(),
         AGENT_VERSION,
         Some(applier),
-        Some(local_server_graphql_url),
+        Some(local_engine),
         Some(net_info.as_ref()),
         Some(sys_info.as_ref()),
         interface_blocklist,

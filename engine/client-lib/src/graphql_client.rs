@@ -13,6 +13,9 @@ use crate::types::*;
 #[derive(Clone)]
 pub struct ClientConfig {
     pub server_url: String,
+    /// API token, sent as `Authorization: Bearer`. Needed if the server runs
+    /// with `POLICY_ENGINE_API_TOKEN` set.
+    pub api_token: Option<String>,
     /// Path to a PEM-encoded CA certificate to trust (for self-signed server certs)
     pub tls_ca_cert: Option<String>,
     /// Skip TLS certificate verification entirely. Use only in development.
@@ -23,6 +26,7 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             server_url: "http://127.0.0.1:8080/graphql".to_string(),
+            api_token: None,
             tls_ca_cert: None,
             danger_accept_invalid_certs: false,
         }
@@ -91,13 +95,15 @@ impl PolicyClient {
             })
         };
 
-        let response = self
+        let mut request = self
             .client
             .post(&self.config.server_url)
             .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .context("Failed to send request to server")?;
+            .json(&body);
+        if let Some(ref token) = self.config.api_token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().context("Failed to send request to server")?;
 
         if !response.status().is_success() {
             return Err(anyhow!(
