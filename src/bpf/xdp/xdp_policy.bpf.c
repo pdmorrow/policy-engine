@@ -550,7 +550,7 @@ static __always_inline void xdp_sni_write_verdict(const struct pkt_meta *meta,
  * the default-action path) is stored so userspace can attribute the entry's
  * per-flow packet/byte counters back to rule_stats (see verdict_harvest.rs).
  * Callers must only invoke this for cacheable flows (pure PASS/DROP — see
- * process_rule_actions' cacheable flag).
+ * CACHE_POLICY in actions.h).
  *
  * __noinline so the key + verdict live in this subprogram's frame instead of
  * xdp_policy_main's: main's frame plus its deepest callee must fit the 512-byte
@@ -1136,8 +1136,8 @@ check_flow_verdict_cache(struct xdp_md *ctx, struct global_stats *stats,
  *
  * Returns the immediate verdict: XDP_DROP if a non-SNI rule dropped, else
  * XDP_PASS (the caller still consults meta->sni_count for the SNI tail call).
- * A rule whose say depends on per-packet state (rule_per_packet) clears
- * *cacheable; one whose MAC criteria were checked sets meta->sni_mac_dep.
+ * A rule whose say depends on per-packet state (rule_per_packet) makes
+ * *cacheable CACHE_PER_PACKET; one whose MAC criteria were checked sets meta->sni_mac_dep.
  */
 static __always_inline __u32
 xdp_apply_l4_rules(struct xdp_md *ctx, struct global_stats *stats,
@@ -1157,8 +1157,10 @@ xdp_apply_l4_rules(struct xdp_md *ctx, struct global_stats *stats,
       struct l4_rule *rule = &policy->rules[r];
       int l4_ok = match_l4(flow_key, rule);
       int quic_ok = match_quic_version(flow_key->flags, rule->quic_version);
-      if (rule_per_packet(l4_ok, quic_ok, rule->mac_match_flags))
-        *cacheable = 0;
+      if (rule_per_packet(l4_ok, quic_ok, rule->mac_match_flags)) {
+        *cacheable &= ~CACHE_POLICY;
+        *cacheable |= CACHE_PER_PACKET;
+      }
       if (l4_ok && quic_ok && rule->mac_match_flags && meta)
         meta->sni_mac_dep = 1; /* RULE_MAC_BOUND */
       if (l4_ok && quic_ok &&
@@ -1386,11 +1388,11 @@ int xdp_policy_main(struct xdp_md *ctx) {
     /* xdp_apply_l4_rules may set it too */
     meta->sni_mac_dep = (per_packet & RULE_MAC_BOUND) != 0;
 
-    /* Cleared by xdp_apply_l4_rules if any matched rule carries a LOG / INSPECT
-     * / TAIL_CALL action, or whose
-     * match depends on per-packet state (rule_per_packet); gates the policy
-     * verdict seed below. */
-    __u8 cacheable = !per_packet && !mac_mismatch;
+    /* CACHE_POLICY is cleared by xdp_apply_l4_rules if any matched rule carries
+     * a LOG / INSPECT / TAIL_CALL action, or one's match depends on per-packet
+     * state (rule_per_packet); gates the verdict seeds below. */
+    __u8 cacheable =
+        !per_packet && !mac_mismatch ? CACHE_POLICY : CACHE_PER_PACKET;
     __u32 final_verdict = xdp_apply_l4_rules(
         ctx, stats, policy, &flow_key, now_ns, pkt_len, pkt_src_mac,
         pkt_dst_mac, meta, &fc_rule_id, &cacheable);
@@ -1423,7 +1425,12 @@ int xdp_policy_main(struct xdp_md *ctx) {
      * short-circuits at the verdict-cache check above instead of re-walking the
      * two-level LPM trie.  Only for cacheable flows (pure PASS/DROP); LOG /
      * INSPECT / SNI flows are excluded so they keep re-evaluating. */
-    if (cacheable)
+#ifdef SURICATA_IPS
+    if (!dropped && (cacheable & CACHE_INSPECT) &&
+        !(cacheable & CACHE_PER_PACKET))
+      xdp_write_inspect_pass_verdict(&flow_key, ctx->ingress_ifindex, now_ns);
+#endif /* SURICATA_IPS */
+    if (cacheable & CACHE_POLICY)
       xdp_policy_write_verdict(&flow_key, dropped ? ACTION_DROP : ACTION_PASS,
                                fc_rule_id, now_ns, ctx->ingress_ifindex);
     if (final_verdict == XDP_PASS)

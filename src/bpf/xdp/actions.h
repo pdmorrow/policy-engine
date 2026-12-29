@@ -3,6 +3,14 @@
 
 #pragma once
 
+/*
+ * How a packet's verdict may be cached, collected in *cacheable while its
+ * rules are applied.
+ */
+#define CACHE_POLICY (1 << 0)     /* as a plain policy verdict */
+#define CACHE_INSPECT (1 << 1)    /* an INSPECT rule marked the flow */
+#define CACHE_PER_PACKET (1 << 2) /* not at all: see rule_per_packet */
+
 #ifdef SURICATA_IPS
 /*
  * ACTION_INSPECT body, outlined from process_rule_actions as two flat
@@ -33,8 +41,8 @@
  * their flows never reach Suricata.  Both lookups live in this cold outlined
  * helper, off the per-packet hot path.
  *
- * Returns 1 if inspection is enabled (caller must then also write the
- * temporary PASS verdict via xdp_write_inspect_pass_verdict), 0 if disabled.
+ * Returns 1 if inspection is enabled (if the flow passes, it then also needs
+ * the temporary PASS verdict: xdp_write_inspect_pass_verdict), 0 if disabled.
  */
 static __noinline int xdp_mark_flow_for_inspect(struct global_stats *gs,
                                                 const struct flow_key *flow_key,
@@ -65,6 +73,10 @@ static __noinline int xdp_mark_flow_for_inspect(struct global_stats *gs,
  * existing DROP verdict if an alert arrived between packets.
  * Uses now_ns (CLOCK_MONOTONIC) — userspace must also use
  * CLOCK_MONOTONIC when writing or comparing expires_ns.
+ *
+ * Only for a flow that every rule has let pass: the verdict takes the flow past
+ * all of them, so an SNI rule still waiting for the ClientHello, a DROP rule
+ * after the INSPECT one or a MAC rule would stop applying.
  */
 static __noinline void
 xdp_write_inspect_pass_verdict(const struct flow_key *flow_key, __u32 ifindex,
@@ -80,12 +92,12 @@ xdp_write_inspect_pass_verdict(const struct flow_key *flow_key, __u32 ifindex,
  * Process all actions for a matched rule in priority order
  * Returns the final XDP verdict (drop or pass).
  *
- * *cacheable is cleared to 0 if this rule carries any action that must run on
- * every packet (LOG — per-packet emission / rate-limit windows; INSPECT — IPS
- * mirroring with its own short verdict TTL; TAIL_CALL).  The caller only seeds
- * the policy verdict cache when *cacheable is still set after all matched
- * rules, so pure PASS/DROP flows get the fast path while LOG/INSPECT flows keep
- * re-evaluating.  Caller initialises *cacheable = 1.
+ * CACHE_POLICY is cleared in *cacheable if this rule carries any action that
+ * must run on every packet (LOG — per-packet emission / rate-limit windows;
+ * INSPECT — IPS mirroring with its own short verdict TTL; TAIL_CALL).  The
+ * caller only seeds the policy verdict cache when it is still set after all
+ * matched rules, so pure PASS/DROP flows get the fast path while LOG/INSPECT
+ * flows keep re-evaluating.  INSPECT sets CACHE_INSPECT instead.
  */
 static __always_inline __u32 process_rule_actions(
     struct xdp_md *ctx, struct global_stats *gs, struct l4_rule *policy,
@@ -110,7 +122,7 @@ static __always_inline __u32 process_rule_actions(
     case ACTION_LOG: {
       /* A LOG rule must be re-evaluated per packet (event emission and
        * rate-limit windows), so its flow cannot be served from the cache. */
-      *cacheable = 0;
+      *cacheable &= ~CACHE_POLICY;
       __u64 param = policy->actions[i].param; /* rate-limit interval in ns */
       if (param > 0) {
         /* Rate limiting via rule_stats.last_log_ns (no extra map needed).
@@ -139,7 +151,7 @@ static __always_inline __u32 process_rule_actions(
         final_verdict = XDP_PASS;
       break;
     case ACTION_TAIL_CALL:
-      *cacheable = 0;
+      *cacheable &= ~CACHE_POLICY;
       if (policy->tail_call_idx < MAX_DISPATCHER_PROGS) {
         if (gs)
           gs->tail_calls++;
@@ -151,11 +163,12 @@ static __always_inline __u32 process_rule_actions(
     case ACTION_INSPECT: {
       /* INSPECT manages its own short PASS verdict (INSPECT_PASS_VERDICT_TTL_NS)
        * and is overwritten with a DROP by the EVE consumer; never seed a
-       * non-expiring policy verdict over it. */
-      *cacheable = 0;
+       * non-expiring policy verdict over it.  The caller writes the PASS
+       * verdict once it knows what the other rules say. */
+      *cacheable &= ~CACHE_POLICY;
       if (xdp_mark_flow_for_inspect(gs, flow_key, now_ns,
                                     ctx->ingress_ifindex))
-        xdp_write_inspect_pass_verdict(flow_key, ctx->ingress_ifindex, now_ns);
+        *cacheable |= CACHE_INSPECT;
       if (final_verdict != XDP_DROP)
         final_verdict = XDP_PASS;
       break;
