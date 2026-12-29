@@ -12,6 +12,7 @@ use log::info;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::suricata_process::{systemd_is_running, ProcessSuricataRuntime};
 use super::suricata_runtime::{DefaultSuricataRuntime, SuricataRuntime};
 
 const DEFAULT_RULES_DIR: &str = "/etc/suricata/rules/policy-engine";
@@ -49,10 +50,17 @@ pub struct SuricataCoordinator {
 }
 
 impl SuricataCoordinator {
-    /// Production constructor — uses `DefaultSuricataRuntime` and standard paths.
+    /// Production constructor, with the standard paths.  Runs Suricata through
+    /// its systemd service, or itself where there is no systemd (containers).
     pub fn new() -> Self {
+        let runtime: Arc<dyn SuricataRuntime> = if systemd_is_running() {
+            Arc::new(DefaultSuricataRuntime::new())
+        } else {
+            info!("systemd is not running: Suricata will run as a child process");
+            Arc::new(ProcessSuricataRuntime::new())
+        };
         Self {
-            runtime: Arc::new(DefaultSuricataRuntime::new()),
+            runtime,
             rules_dir: PathBuf::from(DEFAULT_RULES_DIR),
             eve_path: PathBuf::from(DEFAULT_EVE_PATH),
             cmd_socket: PathBuf::from(DEFAULT_CMD_SOCKET),

@@ -77,8 +77,24 @@ impl DefaultSuricataRuntime {
         }
     }
 
-    fn config_path(&self) -> PathBuf {
+    pub(super) fn config_path(&self) -> PathBuf {
         self.root.join("etc/suricata/policy-engine.yaml")
+    }
+
+    /// Rules installed by suricata-update.
+    pub(super) fn ruleset_path(&self) -> PathBuf {
+        self.root.join("var/lib/suricata/rules/suricata.rules")
+    }
+
+    /// Write the AF-packet YAML config for the given veth-peer interface.
+    pub(super) fn write_config(&self, iface: &str) -> Result<()> {
+        let config_path = self.config_path();
+        std::fs::create_dir_all(config_path.parent().unwrap())
+            .context("Failed to create suricata config dir")?;
+        std::fs::write(&config_path, generate_suricata_yaml(iface))
+            .context("Failed to write policy-engine.yaml")?;
+        info!("Wrote Suricata config to {:?}", config_path);
+        Ok(())
     }
 
     fn env_path(&self) -> PathBuf {
@@ -154,12 +170,8 @@ impl SuricataRuntime for DefaultSuricataRuntime {
     }
 
     fn write_systemd_env(&self, iface: &str) -> Result<()> {
+        self.write_config(iface)?;
         let config_path = self.config_path();
-        std::fs::create_dir_all(config_path.parent().unwrap())
-            .context("Failed to create suricata config dir")?;
-        std::fs::write(&config_path, generate_suricata_yaml(iface))
-            .context("Failed to write policy-engine.yaml")?;
-        info!("Wrote Suricata config to {:?}", config_path);
 
         let env_path = self.env_path();
         std::fs::create_dir_all(env_path.parent().unwrap()).context("Failed to create env dir")?;
@@ -259,7 +271,7 @@ impl SuricataRuntime for DefaultSuricataRuntime {
     }
 
     fn get_ruleset_version(&self) -> Option<String> {
-        let path = self.root.join("var/lib/suricata/rules/suricata.rules");
+        let path = self.ruleset_path();
         if !path.exists() {
             return None;
         }
