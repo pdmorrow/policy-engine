@@ -364,29 +364,9 @@ class GraphQLPolicyClient:
     # Rule commands
     # ========================================================================
 
-    def add_rule(
-        self, options: AddRuleOptions, direction: str = "ingress", timeout: int = 10
-    ) -> OperationResult:
-        """
-        Add a policy rule.
-
-        Args:
-            options: Rule configuration options
-            direction: Traffic direction ("ingress" or "egress")
-            timeout: Request timeout in seconds (default: 10)
-
-        Returns:
-            OperationResult indicating success/failure
-        """
-        mutation = """
-        mutation AddRule($input: AddRuleInput!) {
-            addRule(input: $input) {
-                success
-                message
-            }
-        }
-        """
-
+    @staticmethod
+    def _rule_input(options: AddRuleOptions, direction: str) -> dict[str, Any]:
+        """The AddRuleInput of the GraphQL API for a rule."""
         # Convert actions to GraphQL format (support 2-tuple or 3-tuple with param_ms)
         gql_actions = []
         for entry in options.actions:
@@ -456,7 +436,32 @@ class GraphQLPolicyClient:
                 "windows": [w.to_graphql() for w in options.schedule_windows],
             }
 
-        variables = {"input": input_data}
+        return input_data
+
+    def add_rule(
+        self, options: AddRuleOptions, direction: str = "ingress", timeout: int = 10
+    ) -> OperationResult:
+        """
+        Add a policy rule.
+
+        Args:
+            options: Rule configuration options
+            direction: Traffic direction ("ingress" or "egress")
+            timeout: Request timeout in seconds (default: 10)
+
+        Returns:
+            OperationResult indicating success/failure
+        """
+        mutation = """
+        mutation AddRule($input: AddRuleInput!) {
+            addRule(input: $input) {
+                success
+                message
+            }
+        }
+        """
+
+        variables = {"input": self._rule_input(options, direction)}
         data = self._execute_graphql(mutation, variables)
 
         if "__error__" in data:
@@ -543,72 +548,9 @@ class GraphQLPolicyClient:
         }
         """
 
-        # Map action string to GraphQL enum value
-        action_map: dict[str, str] = {
-            "pass": "PASS",
-            "drop": "DROP",
-            "log": "LOG",
-            "nat": "NAT",
-            "inspect": "INSPECT",
-            "tail_call": "TAIL_CALL",
-            "tailcall": "TAIL_CALL",
+        variables = {
+            "rules": [self._rule_input(options, direction) for options in rules]
         }
-
-        # Map protocol string to GraphQL string value (server expects lowercase)
-        proto_map: dict[str, str] = {
-            "any": "any",
-            "tcp": "tcp",
-            "udp": "udp",
-            "icmp": "icmp",
-            "icmpv6": "icmp",  # Server auto-converts to icmpv6 for IPv6 rules
-        }
-
-        # Map direction string to GraphQL enum
-        gql_direction: str = "INGRESS" if direction == "ingress" else "EGRESS"
-
-        gql_rules = []
-        for options in rules:
-            # Convert actions to GraphQL format (support 2-tuple or 3-tuple with param_ms)
-            gql_actions = []
-            for entry in options.actions:
-                action, priority = entry[0], entry[1]
-                param_ms = entry[2] if len(entry) >= 3 else 0
-                gql_action: str = action_map.get(action.lower(), "PASS")
-                gql_actions.append(
-                    {"action": gql_action, "priority": priority, "param": param_ms}
-                )
-
-            gql_protocol: str = proto_map.get(options.protocol.lower(), "any")
-
-            input_data: dict[str, Any] = {
-                "interface": options.interface,
-                "direction": gql_direction,
-                "protocol": gql_protocol,
-                "actions": gql_actions,
-            }
-
-            if options.sport:
-                input_data["sport"] = options.sport
-            if options.dport:
-                input_data["dport"] = options.dport
-            if options.src:
-                input_data["src"] = options.src
-            if options.dst:
-                input_data["dst"] = options.dst
-            if options.rule_id is not None:
-                input_data["id"] = str(options.rule_id)
-            if options.sni:
-                input_data["sni"] = options.sni
-            if options.quic_version:
-                input_data["quicVersion"] = options.quic_version
-            if options.src_mac:
-                input_data["srcMac"] = options.src_mac
-            if options.dst_mac:
-                input_data["dstMac"] = options.dst_mac
-
-            gql_rules.append(input_data)
-
-        variables = {"rules": gql_rules}
         data = self._execute_graphql(mutation, variables)
 
         if "__error__" in data:

@@ -28,6 +28,7 @@ use super::graphql::{build_schema, AppState, PeerAddr, PolicyEngineSchema};
 use super::metrics::{self, MetricsFormatter, PrometheusFormatter};
 use super::policy_service::{PolicyService, QueueCmd};
 use super::rule_events;
+use super::rule_timers::RuleTimers;
 use super::state_store::FileStateStore;
 #[cfg(feature = "suricata")]
 use super::suricata_coordinator::SuricataCoordinator;
@@ -437,48 +438,28 @@ fn spawn_ipfix_export_loop(state: Arc<AppState>) {
     });
 }
 
-/// Background loop: enforce rule TTL and schedule transitions via a [`DelayQueue`],
+/// Background loop: enforce rule TTL and schedule transitions via [`RuleTimers`],
 /// firing exactly when each rule's next transition is due. Commands to (re)insert
 /// or remove timers arrive on `timer_rx` from the policy service.
 fn spawn_rule_timer_loop(state: Arc<AppState>, timer_rx: mpsc::UnboundedReceiver<QueueCmd>) {
-    use futures_util::StreamExt;
-    use std::collections::HashMap;
-    use tokio_util::time::delay_queue;
-    use tokio_util::time::DelayQueue;
-
     tokio::spawn(async move {
-        let mut queue: DelayQueue<u64> = DelayQueue::new();
-        let mut key_map: HashMap<u64, delay_queue::Key> = HashMap::new();
+        let mut timers = RuleTimers::default();
         let mut cmd_rx = timer_rx;
 
         loop {
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        Some(QueueCmd::Insert { rule_id, at }) => {
-                            // Cancel any existing entry before re-inserting.
-                            if let Some(old_key) = key_map.remove(&rule_id) {
-                                queue.try_remove(&old_key);
-                            }
-                            let key = queue.insert_at(rule_id, at);
-                            key_map.insert(rule_id, key);
-                        }
-                        Some(QueueCmd::Remove { rule_id }) => {
-                            if let Some(key) = key_map.remove(&rule_id) {
-                                queue.try_remove(&key);
-                            }
-                        }
+                        Some(QueueCmd::Insert { rule_id, at }) => timers.set(rule_id, at),
+                        Some(QueueCmd::Remove { rule_id }) => timers.remove(rule_id),
                         // Channel closed (service shutdown) — exit cleanly.
                         None => break,
                     }
                 }
-                Some(expired) = queue.next() => {
-                    let rule_id = *expired.get_ref();
-                    key_map.remove(&rule_id);
+                rule_id = timers.next() => {
                     let next = state.service.lock().await.handle_timer_expiry(rule_id);
                     if let Some(at) = next {
-                        let key = queue.insert_at(rule_id, at);
-                        key_map.insert(rule_id, key);
+                        timers.set(rule_id, at);
                     }
                 }
             }

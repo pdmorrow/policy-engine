@@ -82,8 +82,6 @@ pub struct ManagedRule {
     pub direction: Direction,
     pub lifecycle: RuleLifecycleKind,
     pub state: RuleState,
-    /// Key into the background `DelayQueue`; `None` until the timer task inserts it.
-    pub delay_key: Option<tokio_util::time::delay_queue::Key>,
 }
 
 // ── RuleRegistry ─────────────────────────────────────────────────────────────
@@ -493,7 +491,6 @@ mod tests {
             direction: Direction::Ingress,
             lifecycle: RuleLifecycleKind::Ttl { expires_at },
             state,
-            delay_key: None,
         }
     }
 
@@ -504,7 +501,6 @@ mod tests {
             direction: Direction::Ingress,
             lifecycle: RuleLifecycleKind::Scheduled { schedule },
             state,
-            delay_key: None,
         }
     }
 

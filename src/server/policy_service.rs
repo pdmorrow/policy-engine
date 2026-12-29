@@ -16,7 +16,7 @@ use tokio::sync::broadcast;
 
 // ── Timer queue command ───────────────────────────────────────────────────────
 
-/// Commands sent to the background `DelayQueue` task.
+/// Commands sent to the background rule timer task.
 pub enum QueueCmd {
     /// Schedule a timer to fire at `at` for the given rule.
     Insert {
@@ -1067,6 +1067,28 @@ impl PolicyService {
         origin: RuleOrigin,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<OperationResult> {
+        let direction = params.direction;
+        let num_actions = params.actions.len();
+        let rule_id = self.add_rule_with_lifecycle(params, origin, expires_at)?;
+
+        // The rule is now live in the BPF maps; drop any cached policy verdicts
+        // for this direction so existing flows re-evaluate against the new rule.
+        self.invalidate_flow_verdicts(direction);
+
+        Ok(OperationResult::success(format!(
+            "Added rule {} with {} action(s)",
+            rule_id, num_actions
+        )))
+    }
+
+    /// Add a rule and, if it has a TTL or a schedule, register it and set its
+    /// timer.  Returns its ID.  The caller must flush the cached flow verdicts.
+    fn add_rule_with_lifecycle(
+        &mut self,
+        params: AddRuleParams,
+        origin: RuleOrigin,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<u64> {
         // Validate lifecycle params up-front.
         if params.expires_after_secs.is_some() && params.schedule.is_some() {
             return Err(anyhow!(
@@ -1077,7 +1099,6 @@ impl PolicyService {
         self.ensure_direction_loaded(params.direction)?;
 
         let direction = params.direction;
-        let num_actions = params.actions.len();
         let lifecycle = self.build_lifecycle(&params, expires_at);
         let expires_at = match &lifecycle {
             Some(RuleLifecycleKind::Ttl { expires_at }) => Some(*expires_at),
@@ -1119,7 +1140,7 @@ impl PolicyService {
                 "added"
             };
 
-            // Compute the timer instant for the background DelayQueue task.
+            // Compute the timer instant for the background timer task.
             let timer_at: Option<tokio::time::Instant> = match &lk {
                 RuleLifecycleKind::Ttl { expires_at } => {
                     // Never longer than the rule's full time: a machine without
@@ -1147,7 +1168,6 @@ impl PolicyService {
                 direction,
                 lifecycle: lk,
                 state: initial_state,
-                delay_key: None,
             });
 
             if let Some(at) = timer_at {
@@ -1160,14 +1180,7 @@ impl PolicyService {
             self.emit_rule_event("activated", rule_id, direction, None);
         }
 
-        // The rule is now live in the BPF maps; drop any cached policy verdicts
-        // for this direction so existing flows re-evaluate against the new rule.
-        self.invalidate_flow_verdicts(direction);
-
-        Ok(OperationResult::success(format!(
-            "Added rule {} with {} action(s)",
-            rule_id, num_actions
-        )))
+        Ok(rule_id)
     }
 
     /// Build a [`RuleLifecycleKind`] from the optional TTL / schedule fields of
@@ -1268,7 +1281,7 @@ impl PolicyService {
         }
     }
 
-    /// Handle a timer expiry fired by the background `DelayQueue` task.
+    /// Handle a timer expiry fired by the background timer task.
     ///
     /// - **TTL rule**: removes the rule from the registry; if it was `Active`,
     ///   also removes it from the BPF maps.  Emits an `"expired"` event.
@@ -1416,7 +1429,7 @@ impl PolicyService {
         }
 
         for (i, params) in rules.into_iter().enumerate() {
-            match self.add_rule_inner(params, RuleOrigin::New, None) {
+            match self.add_rule_with_lifecycle(params, RuleOrigin::New, None) {
                 Ok(rule_id) => {
                     results.push(RuleBatchResult {
                         index: i,
@@ -1437,7 +1450,7 @@ impl PolicyService {
         }
 
         // Flush the verdict cache once for the whole batch (rather than per rule
-        // inside add_rule_inner) so existing flows re-evaluate against the new
+        // in the loop above) so existing flows re-evaluate against the new
         // rules without paying the sweep cost on every inserted rule.
         if results.iter().any(|r| r.success) {
             self.invalidate_flow_verdicts(direction);
@@ -3216,7 +3229,6 @@ mod tests {
                 schedule: schedule.to_rule_schedule(),
             },
             state: RuleState::Inactive,
-            delay_key: None,
         });
     }
 
@@ -5906,6 +5918,66 @@ mod tests {
             service.add_rule(pass_rule_params()).unwrap();
             let end = now + chrono::Duration::seconds(60);
             assert_eq!(saved_end(&service), vec![Some(end)]);
+        }
+
+        // ── add_rules_batch ──────────────────────────────────────────────────
+
+        #[test]
+        fn test_batch_registers_ttl_and_scheduled_rules() {
+            // Monday 08:00, an hour before the window opens
+            let now = Utc.with_ymd_and_hms(2024, 1, 8, 8, 0, 0).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut service = PolicyService::new(Box::new(mock_for_add()))
+                .with_clock(Box::new(MockClock { now }))
+                .with_timer_sender(tx);
+            let start = tokio::time::Instant::now();
+
+            let rule = |id, ttl, schedule| AddRuleParams {
+                id: Some(id),
+                dport: id as u16,
+                expires_after_secs: ttl,
+                schedule,
+                ..pass_rule_params()
+            };
+            let results = service.add_rules_batch(
+                vec![
+                    rule(1, Some(60), None),
+                    rule(2, Some(60), Some(mon_9_to_17())),
+                    rule(3, None, Some(mon_9_to_17())),
+                    rule(4, None, None),
+                ],
+                Direction::Ingress,
+            );
+            let ids: Vec<_> = results.iter().map(|r| r.rule_id).collect();
+            assert_eq!(ids, vec![Some(1), None, Some(3), Some(4)]);
+            let error = results[1].error.as_deref().unwrap();
+            assert!(error.contains("mutually exclusive"), "{error}");
+
+            let end = now + chrono::Duration::seconds(60);
+            let mut managed = service.list_managed_rules();
+            managed.sort_by_key(|r| r.rule_id);
+            assert_eq!(managed.len(), 2);
+            assert_eq!(managed[0].state, RuleState::Active);
+            assert!(matches!(
+                managed[0].lifecycle,
+                RuleLifecycleKind::Ttl { expires_at } if expires_at == end
+            ));
+            assert_eq!(managed[1].rule_id, 3);
+            assert_eq!(managed[1].state, RuleState::Inactive);
+
+            let mut timers = Vec::new();
+            while let Ok(QueueCmd::Insert { rule_id, at }) = rx.try_recv() {
+                timers.push((rule_id, at - start));
+            }
+            assert_eq!(timers.len(), 2);
+            assert_eq!((timers[0].0, timers[1].0), (1, 3));
+            assert_about(Some(timers[0].1), 60);
+            assert_about(Some(timers[1].1), 3600);
+
+            let mut saved = service.state_store_for_test().load_rules().unwrap();
+            saved.sort_by_key(|r| r.id);
+            let ends: Vec<_> = saved.iter().map(|r| (r.id, r.expires_at)).collect();
+            assert_eq!(ends, vec![(1, Some(end)), (3, None), (4, None)]);
         }
 
         // ── add_rule with TTL ────────────────────────────────────────────────

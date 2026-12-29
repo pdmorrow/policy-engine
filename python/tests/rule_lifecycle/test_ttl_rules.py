@@ -248,6 +248,58 @@ class TestTTLRuleExpiry:
             "Expired TTL rule should be removed from managedRules"
         )
 
+    def test_batch_ttl_rule_expires(
+        self, graphql_client: GraphQLPolicyClient, attached_ingress, clean_ingress_rules
+    ) -> None:
+        """TTL rules added in a batch expire too, the others in it stay."""
+        result = graphql_client.add_rules_batch(
+            [
+                _drop_rule(
+                    src="198.51.100.1/32",
+                    interface=attached_ingress,
+                    rule_id=9020,
+                    expires_after_secs=5,
+                ),
+                _drop_rule(
+                    src="198.51.100.2/32",
+                    interface=attached_ingress,
+                    rule_id=9021,
+                    expires_after_secs=3600,
+                ),
+                _drop_rule(
+                    src="198.51.100.3/32", interface=attached_ingress, rule_id=9022
+                ),
+            ],
+            direction="ingress",
+        )
+        assert result.success, result.message
+
+        def rule_ids() -> tuple:
+            installed = graphql_client.list_rules(direction="ingress")
+            managed = graphql_client.managed_rules(direction="ingress")
+            return {r.rule_id for r in installed}, {r.rule_id for r in managed}
+
+        assert rule_ids() == ({9020, 9021, 9022}, {9020, 9021})
+        time.sleep(10)
+        assert rule_ids() == ({9021, 9022}, {9021})
+
+    def test_ttl_of_years_does_not_stop_other_timers(
+        self, graphql_client: GraphQLPolicyClient, attached_ingress, clean_ingress_rules
+    ) -> None:
+        """A TTL longer than tokio's timers support is accepted and harmless."""
+        for rule_id, seconds in [(9030, 2**31 - 1), (9031, 5)]:
+            opts = _drop_rule(
+                src=f"198.51.100.{rule_id - 9000}/32",
+                interface=attached_ingress,
+                rule_id=rule_id,
+                expires_after_secs=seconds,
+            )
+            result = graphql_client.add_rule(opts, direction="ingress")
+            assert result.success, result.message
+        time.sleep(10)
+        rules: List[LpmRule] = graphql_client.list_rules(direction="ingress")
+        assert {r.rule_id for r in rules} == {9030}
+
     def test_ttl_rule_drop_then_allow_after_expiry(
         self,
         graphql_client: GraphQLPolicyClient,

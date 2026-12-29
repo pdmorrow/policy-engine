@@ -34,6 +34,7 @@ mod policy_service;
 pub mod quic_initial;
 pub mod rule_events;
 pub mod rule_registry;
+pub mod rule_timers;
 pub mod state_store;
 #[cfg(feature = "suricata")]
 pub mod suricata_coordinator;
