@@ -423,10 +423,10 @@ class TestLifecycleEventSchedulerTransitions:
         server = nodes["server"]
         rule_id = 7020
 
-        # Construct a window: [now-1min, now) — already closing this minute
+        # A window that closes at the next full minute
         wm = self._get_server_week_minutes(server)
         start_wm = (wm - 1) % 10080
-        end_wm = wm
+        end_wm = (wm + 1) % 10080
 
         start_dow, start_rem = divmod(start_wm, 1440)
         start_h, start_m = divmod(start_rem, 60)
@@ -449,8 +449,7 @@ class TestLifecycleEventSchedulerTransitions:
         # Confirm initially active
         managed = graphql_client.managed_rules(direction="ingress")
         mr = next((r for r in managed if r.rule_id == rule_id), None)
-        if mr is None or mr.rule_state != "active":
-            pytest.skip("Window boundary did not produce an active rule")
+        assert mr is not None and mr.rule_state == "active", mr
 
         collect_duration = _SCHEDULER_WAIT + 70  # > 1 min + tick
 
