@@ -208,7 +208,7 @@ pub fn resolve_server_config(
 /// until the restore replaces them (see [`PolicyService::restore_from_store`]).
 fn init_policy_service(
     rule_event_tx: broadcast::Sender<rule_events::RuleLifecycleEvent>,
-    timer_tx: mpsc::Sender<QueueCmd>,
+    timer_tx: mpsc::UnboundedSender<QueueCmd>,
 ) -> std::io::Result<PolicyService> {
     let manager = BpfManager::new().map_err(|e| std::io::Error::other(e.to_string()))?;
     let xdp_already_loaded = manager.xdp_loaded();
@@ -440,7 +440,7 @@ fn spawn_ipfix_export_loop(state: Arc<AppState>) {
 /// Background loop: enforce rule TTL and schedule transitions via a [`DelayQueue`],
 /// firing exactly when each rule's next transition is due. Commands to (re)insert
 /// or remove timers arrive on `timer_rx` from the policy service.
-fn spawn_rule_timer_loop(state: Arc<AppState>, timer_rx: mpsc::Receiver<QueueCmd>) {
+fn spawn_rule_timer_loop(state: Arc<AppState>, timer_rx: mpsc::UnboundedReceiver<QueueCmd>) {
     use futures_util::StreamExt;
     use std::collections::HashMap;
     use tokio_util::time::delay_queue;
@@ -581,7 +581,7 @@ pub async fn run_server(config: ServerConfig) -> std::io::Result<()> {
     // Rule lifecycle broadcaster and timer channel are created up front so their
     // senders can be wired into the service before it is constructed.
     let rule_event_tx = rule_events::start_rule_event_broadcaster();
-    let (timer_tx, timer_rx) = mpsc::channel::<QueueCmd>(1024);
+    let (timer_tx, timer_rx) = mpsc::unbounded_channel::<QueueCmd>();
 
     let service = init_policy_service(rule_event_tx.clone(), timer_tx)?;
 

@@ -19,11 +19,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use log::warn;
 use serde::{Deserialize, Serialize};
 
 use crate::server::policy_service::AddRuleParams;
-use crate::types::{Direction, PolicyAction, StopBehavior, XdpMode};
+use crate::types::{
+    Direction, FlowExportConfig, PolicyAction, StopBehavior, XdpMode, URPF_DISABLED,
+};
 
 // ── Persisted data types ─────────────────────────────────────────────────────
 
@@ -36,6 +39,10 @@ pub struct PersistedRule {
     /// Unknown fields from newer versions are silently ignored on load
     /// (`#[serde(default)]` on `AddRuleParams` fields handles missing ones).
     pub params: AddRuleParams,
+    /// When a rule with `expires_after_secs` ends.  Absent in files written
+    /// before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// An interface attachment as stored on disk.
@@ -53,6 +60,18 @@ pub struct PersistedDefaultAction {
     pub interface: String,
     pub direction: Direction,
     pub action: PolicyAction,
+}
+
+/// XDP forwarding and uRPF settings of an interface.  Only interfaces with at
+/// least one of them enabled have an entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedInterfaceFeatures {
+    pub interface: String,
+    #[serde(default)]
+    pub fib_forwarding: bool,
+    /// One of the `URPF_*` constants.
+    #[serde(default)]
+    pub urpf_mode: u32,
 }
 
 /// The complete persisted state written as a single JSON document.
@@ -78,6 +97,36 @@ pub struct PersistedState {
     /// Interfaces with per-interface Suricata inspection enabled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inspect_interfaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interface_features: Vec<PersistedInterfaceFeatures>,
+    /// IPFIX flow export settings; `None` = never configured.  Not
+    /// feature-gated, for the same reason as `inspect_mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_export: Option<FlowExportConfig>,
+}
+
+impl PersistedState {
+    /// Change the entry of one interface, which is dropped once nothing is
+    /// enabled on it.
+    fn update_interface_features(
+        &mut self,
+        iface: &str,
+        change: impl FnOnce(&mut PersistedInterfaceFeatures),
+    ) {
+        let features = &mut self.interface_features;
+        let mut entry = match features.iter().position(|f| f.interface == iface) {
+            Some(i) => features.remove(i),
+            None => PersistedInterfaceFeatures {
+                interface: iface.to_string(),
+                fib_forwarding: false,
+                urpf_mode: URPF_DISABLED,
+            },
+        };
+        change(&mut entry);
+        if entry.fib_forwarding || entry.urpf_mode != URPF_DISABLED {
+            features.push(entry);
+        }
+    }
 }
 
 // ── Trait ─────────────────────────────────────────────────────────────────────
@@ -89,7 +138,12 @@ pub struct PersistedState {
 pub trait StateStore: Send + Sync {
     // ── Rules ────────────────────────────────────────────────────────────────
 
-    fn save_rule(&self, id: u64, params: &AddRuleParams) -> Result<()>;
+    fn save_rule(
+        &self,
+        id: u64,
+        params: &AddRuleParams,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<()>;
     fn delete_rule(&self, id: u64) -> Result<()>;
     /// Remove all persisted rules for `direction` (called on `flush_rules`).
     fn clear_rules(&self, direction: Direction) -> Result<()>;
@@ -132,6 +186,18 @@ pub trait StateStore: Send + Sync {
     fn save_inspect_interface(&self, iface: &str, enabled: bool) -> Result<()>;
     /// Load the persisted inspect state as (mode, enabled interfaces).
     fn load_inspect_state(&self) -> Result<(Option<String>, Vec<String>)>;
+
+    // ── XDP forwarding and uRPF ──────────────────────────────────────────────
+
+    fn save_fib_forwarding(&self, iface: &str, enabled: bool) -> Result<()>;
+    /// `mode` is one of the `URPF_*` constants.
+    fn save_urpf(&self, iface: &str, mode: u32) -> Result<()>;
+    fn load_interface_features(&self) -> Result<Vec<PersistedInterfaceFeatures>>;
+
+    // ── IPFIX flow export ────────────────────────────────────────────────────
+
+    fn save_flow_export(&self, config: &FlowExportConfig) -> Result<()>;
+    fn load_flow_export(&self) -> Result<Option<FlowExportConfig>>;
 }
 
 // ── InMemoryStateStore (tests) ────────────────────────────────────────────────
@@ -149,13 +215,19 @@ impl InMemoryStateStore {
 }
 
 impl StateStore for InMemoryStateStore {
-    fn save_rule(&self, id: u64, params: &AddRuleParams) -> Result<()> {
+    fn save_rule(
+        &self,
+        id: u64,
+        params: &AddRuleParams,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<()> {
         let mut s = self.state.lock().unwrap();
         // Upsert by id
         s.rules.retain(|r| r.id != id);
         s.rules.push(PersistedRule {
             id,
             params: params.clone(),
+            expires_at,
         });
         Ok(())
     }
@@ -265,6 +337,32 @@ impl StateStore for InMemoryStateStore {
         let s = self.state.lock().unwrap();
         Ok((s.inspect_mode.clone(), s.inspect_interfaces.clone()))
     }
+
+    fn save_fib_forwarding(&self, iface: &str, enabled: bool) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        s.update_interface_features(iface, |f| f.fib_forwarding = enabled);
+        Ok(())
+    }
+
+    fn save_urpf(&self, iface: &str, mode: u32) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        s.update_interface_features(iface, |f| f.urpf_mode = mode);
+        Ok(())
+    }
+
+    fn load_interface_features(&self) -> Result<Vec<PersistedInterfaceFeatures>> {
+        Ok(self.state.lock().unwrap().interface_features.clone())
+    }
+
+    fn save_flow_export(&self, config: &FlowExportConfig) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        s.flow_export = Some(config.clone());
+        Ok(())
+    }
+
+    fn load_flow_export(&self) -> Result<Option<FlowExportConfig>> {
+        Ok(self.state.lock().unwrap().flow_export.clone())
+    }
 }
 
 // ── FileStateStore (production) ───────────────────────────────────────────────
@@ -322,12 +420,18 @@ impl FileStateStore {
 }
 
 impl StateStore for FileStateStore {
-    fn save_rule(&self, id: u64, params: &AddRuleParams) -> Result<()> {
+    fn save_rule(
+        &self,
+        id: u64,
+        params: &AddRuleParams,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<()> {
         let mut s = self.state.lock().unwrap();
         s.rules.retain(|r| r.id != id);
         s.rules.push(PersistedRule {
             id,
             params: params.clone(),
+            expires_at,
         });
         self.persist(&s)
     }
@@ -433,11 +537,38 @@ impl StateStore for FileStateStore {
         let s = self.state.lock().unwrap();
         Ok((s.inspect_mode.clone(), s.inspect_interfaces.clone()))
     }
+
+    fn save_fib_forwarding(&self, iface: &str, enabled: bool) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        s.update_interface_features(iface, |f| f.fib_forwarding = enabled);
+        self.persist(&s)
+    }
+
+    fn save_urpf(&self, iface: &str, mode: u32) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        s.update_interface_features(iface, |f| f.urpf_mode = mode);
+        self.persist(&s)
+    }
+
+    fn load_interface_features(&self) -> Result<Vec<PersistedInterfaceFeatures>> {
+        Ok(self.state.lock().unwrap().interface_features.clone())
+    }
+
+    fn save_flow_export(&self, config: &FlowExportConfig) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        s.flow_export = Some(config.clone());
+        self.persist(&s)
+    }
+
+    fn load_flow_export(&self) -> Result<Option<FlowExportConfig>> {
+        Ok(self.state.lock().unwrap().flow_export.clone())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::URPF_STRICT;
 
     /// A state.json written before the inspect fields existed must load with
     /// inspect disabled — and one written by an -ips build must round-trip
@@ -493,6 +624,56 @@ mod tests {
         assert!(mode.is_none());
         assert_eq!(interfaces, vec!["eth1".to_string()]);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A daemon restart must find the settings as they were left.
+    #[test]
+    fn file_store_interface_features_and_flow_export_survive_reopen() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "pe_state_features_test_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let store = FileStateStore::new(&path);
+            assert!(store.load_flow_export().unwrap().is_none());
+            store.save_fib_forwarding("eth0", true).unwrap();
+            store.save_urpf("eth0", URPF_STRICT).unwrap();
+            store.save_urpf("eth1", URPF_STRICT).unwrap();
+            store.save_fib_forwarding("eth0", false).unwrap();
+            store.save_urpf("eth1", URPF_DISABLED).unwrap();
+            store
+                .save_flow_export(&FlowExportConfig {
+                    enabled: true,
+                    collector_host: "192.0.2.1".to_string(),
+                    collector_port: 9995,
+                    idle_timeout_s: 7,
+                    active_timeout_s: 70,
+                })
+                .unwrap();
+        }
+        let store = FileStateStore::new(&path);
+        assert_eq!(
+            store.load_interface_features().unwrap(),
+            vec![PersistedInterfaceFeatures {
+                interface: "eth0".to_string(),
+                fib_forwarding: false,
+                urpf_mode: URPF_STRICT,
+            }]
+        );
+        let flow = store.load_flow_export().unwrap().unwrap();
+        assert!(flow.enabled);
+        assert_eq!(flow.collector_host, "192.0.2.1");
+        assert_eq!(
+            (
+                flow.collector_port,
+                flow.idle_timeout_s,
+                flow.active_timeout_s
+            ),
+            (9995, 7, 70)
+        );
         let _ = std::fs::remove_file(&path);
     }
 

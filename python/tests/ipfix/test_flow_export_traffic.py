@@ -25,6 +25,8 @@ import time
 from tenacity import retry, retry_if_exception_type, stop_after_delay, wait_fixed
 
 from netsim.testkit.nping_utils import send_ping, send_tcp_syn
+from netsim.testkit.systemd_utils import restart_service
+from tests.ipfix.conftest import _wait_for_policy_engine_http
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -544,3 +546,33 @@ class TestIpfixRecordAddresses:
                 f"Client IP appears byte-swapped as {client_ip_swapped} "
                 f"(expected {client_ip_str}) — byte-order bug in IPFIX encoder"
             )
+
+
+def test_flow_export_survives_restart(
+    nodes,
+    graphql_client,
+    attached_ingress,
+    clean_ingress_rules,
+    flow_export_enabled,
+    server_ip_v4,
+    client_interface,
+    nmap_installed,
+) -> None:
+    """After a restart, flows are still recorded and exported as configured."""
+    before = graphql_client.get_flow_export_status()
+    status = restart_service(nodes["server"], "policy-engine")
+    assert status.is_healthy, status.status_text
+    _wait_for_policy_engine_http(nodes["server"])
+
+    after = graphql_client.get_flow_export_status()
+    assert after.enabled
+    for field in ("collector_host", "collector_port", "idle_timeout_s"):
+        assert getattr(after, field) == getattr(before, field), field
+
+    send_ping(
+        nodes["client"], server_ip_v4, count=10, interface=client_interface.if_name
+    )
+    deadline = time.monotonic() + _EXPORT_WAIT_S
+    while graphql_client.get_flow_export_status().flows_exported_total == 0:
+        assert time.monotonic() < deadline, "no flows exported after the restart"
+        time.sleep(_EXPORT_POLL_S)

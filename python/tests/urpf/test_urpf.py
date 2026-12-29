@@ -30,6 +30,7 @@ import time
 import netaddr
 
 from netsim.testkit.nping_utils import NpingOptions, NpingProtocol, run_nping
+from tests.urpf.conftest import restart_policy_engine
 
 logger = logging.getLogger(__name__)
 
@@ -369,3 +370,32 @@ class TestUrpf:
         logger.info(
             f"uRPF off, spoof {spoof_src}: urpf_drop_packets={stats.urpf_drop_packets}"
         )
+
+    def test_urpf_survives_restart(
+        self,
+        nodes,
+        node_interfaces,
+        topology,
+        policy_client,
+        urpf_strict,
+        nmap_installed,
+    ):
+        """After a restart, uRPF is still strict, and still drops."""
+        iface = self._transit_net1_iface(node_interfaces)
+        restart_policy_engine(nodes["transit"])
+        assert policy_client.get_urpf(iface).upper() == "STRICT"
+
+        policy_client.clear_global_stats(iface, direction="ingress")
+        server_ip = self._server_ip(node_interfaces)
+        client_iface = self._client_net1_iface(node_interfaces)
+        spoof_src = self._net2_spoof_source(topology)
+        _send_spoofed(nodes["client"], client_iface, spoof_src, server_ip)
+        time.sleep(_SETTLE_SECONDS)
+        stats = self._ingress_stats(policy_client, node_interfaces)
+        assert stats.urpf_drop_packets >= _SPOOF_COUNT
+        assert _ping(nodes["client"], server_ip), "legitimate traffic dropped"
+
+        # Switching it off must not come back with the next restart.
+        assert policy_client.set_urpf(iface, "off").success
+        restart_policy_engine(nodes["transit"])
+        assert policy_client.get_urpf(iface).upper() == "OFF"

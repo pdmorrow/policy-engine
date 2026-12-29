@@ -148,12 +148,12 @@ Rules match on any combination of source/destination IP prefix (LPM), ports, pro
 
 ## State Persistence
 
-Rule state is persisted to `/var/lib/policy-engine/state.json` using atomic writes (write `.tmp` → `rename`). The `StateStore` trait abstracts the backing store:
+Rules, attachments and settings are persisted to `/var/lib/policy-engine/state.json` using atomic writes (write `.tmp` → `rename`). The `StateStore` trait abstracts the backing store:
 
 - **`FileStateStore`**: Production. Maintains in-memory `Mutex<PersistedState>` and writes the full JSON file on every mutation.
 - **`InMemoryStateStore`**: Tests only. No I/O.
 
-`restore_from_store()` replays default actions first, then rules, then attachments, so that programs are attached with their full policy. Per-entry errors are logged as warnings and skipped to avoid one bad rule blocking the rest.
+`restore_from_store()` replays default actions first, then rules (a TTL rule with its original end time), uRPF / XDP forwarding / flow export settings, and attachments last, so that programs are attached with their full policy. Per-entry errors are logged as warnings and skipped to avoid one bad rule blocking the rest.
 
 ---
 

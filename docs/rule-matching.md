@@ -1038,6 +1038,8 @@ with exponential backoff (1 s → 30 s).
 
 ### Persistence
 
-The rule registry is **in-memory only** and does not survive server restarts.
-Managed rules must be re-added after a restart; any partially-elapsed TTL resets.
+Managed rules survive restarts and reboots. The end time of a TTL rule is saved
+with it, so time that passes while the server is not running counts: a rule whose
+end has passed is dropped at the next start. (The end time is not known for rules
+saved by versions that didn't store it; their full time starts once more.)
 ```

@@ -112,9 +112,8 @@ policy-client fib-forwarding status
 ## Persistence
 
 XDP Forward Mode state is stored in a BPF hash map (`fib_config_map`, keyed
-by ifindex) pinned to `/sys/fs/bpf/policy_engine/`. It survives policy-engine
-restarts as long as the pinned BPF state is not cleaned up (i.e. the BPF
-program version has not changed). After a software upgrade that changes the
-BPF programs, all configuration must be reapplied. The controller also
+by ifindex) pinned to `/sys/fs/bpf/policy_engine/`. It is also saved in
+`/var/lib/policy-engine/state.json`, from where it is restored at every start,
+upgrades and reboots included. The controller also
 persists the per-interface enabled set in its SQLite store (`node_interfaces.
 fib_forwarding`) and re-pushes it to the agent after restart.

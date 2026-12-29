@@ -346,7 +346,8 @@ impl FlowCacheEntry {
 unsafe impl plain::Plain for FlowCacheEntry {}
 
 /// Flow export configuration (persisted in state file; not a BPF struct).
-#[cfg(feature = "ipfix")]
+///
+/// Not feature-gated, so that a build without IPFIX keeps the saved settings.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FlowExportConfig {
     pub enabled: bool,
@@ -356,7 +357,6 @@ pub struct FlowExportConfig {
     pub active_timeout_s: u32,
 }
 
-#[cfg(feature = "ipfix")]
 impl Default for FlowExportConfig {
     fn default() -> Self {
         Self {

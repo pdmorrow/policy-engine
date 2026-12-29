@@ -23,7 +23,7 @@ Environment=POLICY_ENGINE_BIND_PORT=8080
 Environment=RUST_LOG=info
 # Two runtime dirs because the codebase has historically used both spellings:
 #   /run/policy_engine  — bpf_manager mode/attachment metadata
-#   /run/policy-engine  — suricata eve.sock, flow_export_config.json
+#   /run/policy-engine  — suricata eve.sock
 RuntimeDirectory=policy_engine policy-engine
 StateDirectory=policy-engine
 
