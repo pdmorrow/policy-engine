@@ -37,7 +37,7 @@ use super::rule_registry::{
     is_in_schedule, ManagedRule, RuleLifecycleKind, RuleRegistry, RuleSchedule, RuleState,
     WeeklyTimePoint, WeeklyWindow,
 };
-use super::state_store::StateStore;
+use super::state_store::{PersistedInterfaceFeatures, StateStore};
 
 // ── Clock abstraction (for testability) ──────────────────────────────────────
 
@@ -223,7 +223,7 @@ pub struct PolicyService {
     tc_loaded: bool,
     /// Cached attachment state to avoid expensive get_attached_interfaces() on every add_rule()
     has_attachments: bool,
-    /// Current flow export / IPFIX configuration (kept in memory; persisted separately)
+    /// Current flow export / IPFIX configuration
     #[cfg(feature = "ipfix")]
     flow_export_config: FlowExportConfig,
     /// In-memory registry of rules with TTL or schedule constraints.
@@ -236,7 +236,7 @@ pub struct PolicyService {
     stop_behavior: StopBehavior,
     /// Sender half of the timer background task command channel.
     /// `None` in tests that don't need timers.
-    pub(crate) timer_tx: Option<tokio::sync::mpsc::Sender<QueueCmd>>,
+    pub(crate) timer_tx: Option<tokio::sync::mpsc::UnboundedSender<QueueCmd>>,
     /// Enables kernel IP forwarding before uRPF / FIB-forward are turned on
     /// (both rely on the forwarding-gated `bpf_fib_lookup`). Mockable; defaults
     /// to a no-op in test builds so unit tests never write the host's sysctls.
@@ -342,6 +342,12 @@ impl PolicyService {
         tc_loaded: bool,
     ) -> Self {
         let stop_behavior = state_store.load_stop_behavior().unwrap_or_default();
+        #[cfg(feature = "ipfix")]
+        let flow_export_config = state_store
+            .load_flow_export()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         Self {
             bpf_ops,
             state_store,
@@ -350,7 +356,7 @@ impl PolicyService {
             tc_loaded,
             has_attachments: false,
             #[cfg(feature = "ipfix")]
-            flow_export_config: load_flow_export_config().unwrap_or_default(),
+            flow_export_config,
             rule_registry: RuleRegistry::new(),
             rule_event_tx: None,
             clock: Box::new(SystemClock),
@@ -366,7 +372,8 @@ impl PolicyService {
         self.state_store.as_ref()
     }
 
-    /// Restore default actions, rules, and attachments from the state store.
+    /// Restore default actions, rules, interface settings, flow export and
+    /// attachments from the state store.
     ///
     /// Called once at startup, when this run's BPF maps are empty.  Attaching
     /// comes last: a previous run's programs may still be attached (stop
@@ -397,6 +404,10 @@ impl PolicyService {
             .state_store
             .load_rules()
             .context("restore: failed to load rules")?;
+        let interface_features = self
+            .state_store
+            .load_interface_features()
+            .context("restore: failed to load interface features")?;
 
         // 1. Per-interface default actions.
         for entry in default_actions {
@@ -424,10 +435,26 @@ impl PolicyService {
         let rule_count = rules.len();
         let mut restored = 0usize;
         for persisted in rules {
+            if persisted
+                .expires_at
+                .is_some_and(|at| at <= self.clock.now_utc())
+            {
+                info!(
+                    "restore: rule {} expired while the daemon was not running",
+                    persisted.id
+                );
+                if let Err(e) = self.state_store.delete_rule(persisted.id) {
+                    warn!(
+                        "state_store: failed to remove rule {}: {:#}",
+                        persisted.id, e
+                    );
+                }
+                continue;
+            }
             // Ensure the ID is set so add_rule_inner reuses it.
             let mut params = persisted.params;
             params.id = Some(persisted.id);
-            match self.add_rule_unattached(params, RuleOrigin::Saved) {
+            match self.add_rule_unattached(params, RuleOrigin::Saved, persisted.expires_at) {
                 Ok(_) => restored += 1,
                 Err(e) => warn!(
                     "restore: failed to restore rule {}: {:#} — skipping",
@@ -436,7 +463,26 @@ impl PolicyService {
             }
         }
 
-        // 3. Attachments: from here on the restored policy is enforced.
+        // 3. XDP forwarding and uRPF.
+        for features in interface_features {
+            if let Err(e) = self.restore_interface_features(&features) {
+                warn!(
+                    "restore: failed to restore forwarding and uRPF settings of {}: {:#} — skipping",
+                    features.interface, e
+                );
+            }
+        }
+
+        // 4. Flow export: the configuration is loaded already, but the new
+        // programs only record flows once told to.
+        #[cfg(feature = "ipfix")]
+        if self.flow_export_config.enabled {
+            if let Err(e) = self.set_flow_cache_enabled(true) {
+                warn!("restore: failed to enable flow export: {:#}", e);
+            }
+        }
+
+        // 5. Attachments: from here on the restored policy is enforced.
         for attachment in attachments {
             let result = match attachment.direction {
                 Direction::Ingress => {
@@ -470,16 +516,17 @@ impl PolicyService {
     }
 
     /// Wire up the background timer task command sender.
-    pub fn with_timer_sender(mut self, tx: tokio::sync::mpsc::Sender<QueueCmd>) -> Self {
+    pub fn with_timer_sender(mut self, tx: tokio::sync::mpsc::UnboundedSender<QueueCmd>) -> Self {
         self.timer_tx = Some(tx);
         self
     }
 
     /// Fire-and-forget: ask the background timer task to schedule a wakeup for
-    /// `rule_id` at `at`.  Silently logs a warning if the channel is full.
+    /// `rule_id` at `at`.  The channel is unbounded: a restore can queue any number
+    /// of timers before the task starts, and a rule without one never ends.
     fn send_timer_insert(&self, rule_id: u64, at: tokio::time::Instant) {
         if let Some(ref tx) = self.timer_tx {
-            if let Err(e) = tx.try_send(QueueCmd::Insert { rule_id, at }) {
+            if let Err(e) = tx.send(QueueCmd::Insert { rule_id, at }) {
                 warn!(
                     "timer_tx: failed to send Insert for rule {}: {}",
                     rule_id, e
@@ -489,10 +536,10 @@ impl PolicyService {
     }
 
     /// Fire-and-forget: ask the background timer task to cancel the timer for
-    /// `rule_id`.  Silently logs a warning if the channel is full.
+    /// `rule_id`.
     fn send_timer_remove(&self, rule_id: u64) {
         if let Some(ref tx) = self.timer_tx {
-            if let Err(e) = tx.try_send(QueueCmd::Remove { rule_id }) {
+            if let Err(e) = tx.send(QueueCmd::Remove { rule_id }) {
                 warn!(
                     "timer_tx: failed to send Remove for rule {}: {}",
                     rule_id, e
@@ -1008,15 +1055,17 @@ impl PolicyService {
     /// Add a policy rule
     pub fn add_rule(&mut self, params: AddRuleParams) -> Result<OperationResult> {
         self.check_attachments(params.direction)?;
-        self.add_rule_unattached(params, RuleOrigin::New)
+        self.add_rule_unattached(params, RuleOrigin::New, None)
     }
 
     /// [`Self::add_rule`] without requiring an attached program, for restoring
-    /// rules before the programs are attached.
+    /// rules before the programs are attached.  `expires_at` is the end of a
+    /// saved TTL rule; without it, the rule's full time starts now.
     fn add_rule_unattached(
         &mut self,
         params: AddRuleParams,
         origin: RuleOrigin,
+        expires_at: Option<DateTime<Utc>>,
     ) -> Result<OperationResult> {
         // Validate lifecycle params up-front.
         if params.expires_after_secs.is_some() && params.schedule.is_some() {
@@ -1029,9 +1078,13 @@ impl PolicyService {
 
         let direction = params.direction;
         let num_actions = params.actions.len();
-        let lifecycle = self.build_lifecycle(&params);
+        let lifecycle = self.build_lifecycle(&params, expires_at);
+        let expires_at = match &lifecycle {
+            Some(RuleLifecycleKind::Ttl { expires_at }) => Some(*expires_at),
+            _ => None,
+        };
 
-        let rule_id = self.add_rule_inner(params.clone(), origin)?;
+        let rule_id = self.add_rule_inner(params.clone(), origin, expires_at)?;
         // Keep the id add_rule_inner assigned: the scheduler re-adds these
         // params on each window open, and must install under the same id that
         // the registry (and deactivation) knows the rule by.
@@ -1069,7 +1122,14 @@ impl PolicyService {
             // Compute the timer instant for the background DelayQueue task.
             let timer_at: Option<tokio::time::Instant> = match &lk {
                 RuleLifecycleKind::Ttl { expires_at } => {
-                    let dur = (*expires_at - now_utc).to_std().unwrap_or_default();
+                    // Never longer than the rule's full time: a machine without
+                    // a battery-backed clock can boot with one that is far
+                    // behind.
+                    let full = u64::from(params.expires_after_secs.unwrap_or_default());
+                    let dur = (*expires_at - now_utc)
+                        .to_std()
+                        .unwrap_or_default()
+                        .min(std::time::Duration::from_secs(full));
                     Some(tokio::time::Instant::now() + dur)
                 }
                 RuleLifecycleKind::Scheduled { schedule } => {
@@ -1111,10 +1171,17 @@ impl PolicyService {
     }
 
     /// Build a [`RuleLifecycleKind`] from the optional TTL / schedule fields of
-    /// `params`.  Returns `None` for permanent rules.
-    fn build_lifecycle(&self, params: &AddRuleParams) -> Option<RuleLifecycleKind> {
+    /// `params`.  Returns `None` for permanent rules.  `expires_at`: see
+    /// [`Self::add_rule_unattached`].
+    fn build_lifecycle(
+        &self,
+        params: &AddRuleParams,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Option<RuleLifecycleKind> {
         if let Some(secs) = params.expires_after_secs {
-            let expires_at = self.clock.now_utc() + chrono::Duration::seconds(secs as i64);
+            let expires_at = expires_at.unwrap_or_else(|| {
+                self.clock.now_utc() + chrono::Duration::seconds(i64::from(secs))
+            });
             Some(RuleLifecycleKind::Ttl { expires_at })
         } else {
             params
@@ -1274,7 +1341,7 @@ impl PolicyService {
                     }
                     RuleState::Inactive => {
                         // Window just opened — activate.
-                        match self.add_rule_inner(params, RuleOrigin::Saved) {
+                        match self.add_rule_inner(params, RuleOrigin::Saved, None) {
                             Ok(_) => {
                                 if let Some(m) = self.rule_registry.get_mut(rule_id) {
                                     m.state = RuleState::Active;
@@ -1349,7 +1416,7 @@ impl PolicyService {
         }
 
         for (i, params) in rules.into_iter().enumerate() {
-            match self.add_rule_inner(params, RuleOrigin::New) {
+            match self.add_rule_inner(params, RuleOrigin::New, None) {
                 Ok(rule_id) => {
                     results.push(RuleBatchResult {
                         index: i,
@@ -1380,7 +1447,13 @@ impl PolicyService {
     }
 
     /// Inner add_rule logic — skips attachment and program checks (caller must ensure).
-    fn add_rule_inner(&mut self, params: AddRuleParams, origin: RuleOrigin) -> Result<u64> {
+    /// `expires_at` is only saved with the rule.
+    fn add_rule_inner(
+        &mut self,
+        params: AddRuleParams,
+        origin: RuleOrigin,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<u64> {
         // Validate actions
         if params.actions.is_empty() {
             return Err(anyhow!("At least one action must be specified"));
@@ -1571,7 +1644,10 @@ impl PolicyService {
         // Persist with the assigned ID so restore reproduces the same rule_id.
         let mut persisted_params = params.clone();
         persisted_params.id = Some(rule_id);
-        if let Err(e) = self.state_store.save_rule(rule_id, &persisted_params) {
+        if let Err(e) = self
+            .state_store
+            .save_rule(rule_id, &persisted_params, expires_at)
+        {
             warn!("state_store: failed to persist rule {}: {:#}", rule_id, e);
         }
 
@@ -2174,6 +2250,12 @@ impl PolicyService {
             FIB_FORWARD_DISABLED
         };
         self.bpf_ops.set_fib_config(interface, &config)?;
+        if let Err(e) = self.state_store.save_fib_forwarding(interface, enabled) {
+            warn!(
+                "state_store: failed to persist FIB forwarding for {}: {:#}",
+                interface, e
+            );
+        }
         let state = if enabled { "enabled" } else { "disabled" };
         Ok(OperationResult::success(format!(
             "FIB forwarding {} on {}",
@@ -2221,6 +2303,12 @@ impl PolicyService {
         let mut config = self.bpf_ops.get_fib_config(interface)?;
         config.urpf_mode = mode;
         self.bpf_ops.set_fib_config(interface, &config)?;
+        if let Err(e) = self.state_store.save_urpf(interface, mode) {
+            warn!(
+                "state_store: failed to persist uRPF mode for {}: {:#}",
+                interface, e
+            );
+        }
         let desc = match mode {
             URPF_LOOSE => "loose",
             URPF_STRICT => "strict",
@@ -2230,6 +2318,25 @@ impl PolicyService {
             "uRPF {} on {}",
             desc, interface
         )))
+    }
+
+    /// Put the saved forwarding and uRPF settings of an interface into this
+    /// run's empty maps.  Unlike [`Self::set_urpf`], this doesn't need an
+    /// attached XDP program: at startup, attaching comes last.
+    fn restore_interface_features(&mut self, saved: &PersistedInterfaceFeatures) -> Result<()> {
+        self.ensure_programs_loaded()?;
+        // Not set any more after a reboot; see set_fib_forwarding and set_urpf.
+        self.forwarding
+            .enable_ip_forwarding(&saved.interface)
+            .context("enabling IP forwarding")?;
+        let mut config = self.bpf_ops.get_fib_config(&saved.interface)?;
+        config.mode = if saved.fib_forwarding {
+            FIB_FORWARD_ENABLED
+        } else {
+            FIB_FORWARD_DISABLED
+        };
+        config.urpf_mode = saved.urpf_mode;
+        self.bpf_ops.set_fib_config(&saved.interface, &config)
     }
 
     /// Get the current uRPF mode for a single interface
@@ -2270,24 +2377,32 @@ impl PolicyService {
     /// persists the configuration to disk so it survives daemon restarts.
     #[cfg(feature = "ipfix")]
     pub fn configure_flow_export(&mut self, config: FlowExportConfig) -> Result<OperationResult> {
+        self.set_flow_cache_enabled(config.enabled)?;
+        let state = if config.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        if let Err(e) = self.state_store.save_flow_export(&config) {
+            warn!("state_store: failed to persist flow export: {:#}", e);
+        }
+        self.flow_export_config = config;
+        Ok(OperationResult::success(format!("Flow export {}", state)))
+    }
+
+    /// Tell the BPF programs whether to record flows for the exporter.
+    #[cfg(feature = "ipfix")]
+    fn set_flow_cache_enabled(&mut self, enabled: bool) -> Result<()> {
         self.ensure_programs_loaded()?;
-        let bpf_config = FlowCacheConfig {
-            enabled: if config.enabled {
+        let config = FlowCacheConfig {
+            enabled: if enabled {
                 FLOW_CACHE_ENABLED
             } else {
                 FLOW_CACHE_DISABLED
             },
             ..Default::default()
         };
-        self.bpf_ops.set_flow_cache_config(&bpf_config)?;
-        let state = if config.enabled {
-            "enabled"
-        } else {
-            "disabled"
-        };
-        self.flow_export_config = config;
-        save_flow_export_config(&self.flow_export_config);
-        Ok(OperationResult::success(format!("Flow export {}", state)))
+        self.bpf_ops.set_flow_cache_config(&config)
     }
 
     /// Get the current flow export configuration.
@@ -2436,30 +2551,6 @@ impl PolicyService {
             program, direction, slot
         )))
     }
-}
-
-#[cfg(feature = "ipfix")]
-const FLOW_EXPORT_CONFIG_PATH: &str = "/var/run/policy-engine/flow_export_config.json";
-
-/// Persist the flow export config to disk so it survives daemon restarts.
-#[cfg(feature = "ipfix")]
-fn save_flow_export_config(config: &FlowExportConfig) {
-    match serde_json::to_string_pretty(config) {
-        Ok(json) => {
-            if let Err(e) = std::fs::write(FLOW_EXPORT_CONFIG_PATH, json) {
-                debug!("Failed to persist flow export config: {}", e);
-            }
-        }
-        Err(e) => debug!("Failed to serialize flow export config: {}", e),
-    }
-}
-
-/// Load a previously persisted flow export config from disk.
-/// Returns None if the file does not exist or cannot be parsed.
-#[cfg(feature = "ipfix")]
-pub fn load_flow_export_config() -> Option<FlowExportConfig> {
-    let data = std::fs::read_to_string(FLOW_EXPORT_CONFIG_PATH).ok()?;
-    serde_json::from_str(&data).ok()
 }
 
 /// Shown for, and accepted as, the source and destination of a rule that applies
@@ -2844,6 +2935,100 @@ mod tests {
         assert!(r.success);
     }
 
+    // ── Interface settings and flow export across restarts ──────────────────
+
+    /// Settings made through one service must be put in place by the next one,
+    /// forwarding sysctls included: a reboot resets those.
+    #[test]
+    fn fib_forwarding_and_urpf_are_restored() {
+        use crate::server::ip_forwarding::MockForwardingControl;
+        use crate::server::state_store::InMemoryStateStore;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let configs = Arc::new(Mutex::new(HashMap::<String, FibConfig>::new()));
+        let mock_with = |configs: &Arc<Mutex<HashMap<String, FibConfig>>>| {
+            let mut mock = create_mock_with_loaded_programs();
+            mock.expect_get_attached_interfaces()
+                .returning(|| vec![ingress_attachment("eth0"), ingress_attachment("eth1")]);
+            let c = configs.clone();
+            mock.expect_get_fib_config()
+                .returning(move |i| Ok(c.lock().unwrap().get(i).copied().unwrap_or_default()));
+            let c = configs.clone();
+            mock.expect_set_fib_config().returning(move |i, cfg| {
+                c.lock().unwrap().insert(i.to_string(), *cfg);
+                Ok(())
+            });
+            mock.expect_finish_takeover().return_const(());
+            mock
+        };
+        let mut service = PolicyService::new(Box::new(mock_with(&configs)));
+        service.set_urpf("eth0", URPF_STRICT).unwrap();
+        service.set_fib_forwarding("eth0", true).unwrap();
+        service.set_urpf("eth1", URPF_LOOSE).unwrap();
+        service.set_urpf("eth1", URPF_DISABLED).unwrap();
+        let saved = service
+            .state_store_for_test()
+            .load_interface_features()
+            .unwrap();
+
+        let store = InMemoryStateStore::new();
+        for f in saved {
+            store
+                .save_fib_forwarding(&f.interface, f.fib_forwarding)
+                .unwrap();
+            store.save_urpf(&f.interface, f.urpf_mode).unwrap();
+        }
+        let configs = Arc::new(Mutex::new(HashMap::new()));
+        let mut fwd = MockForwardingControl::new();
+        fwd.expect_enable_ip_forwarding()
+            .withf(|iface| iface == "eth0")
+            .times(1)
+            .returning(|_| Ok(()));
+        let mut service = PolicyService::new_with_state(
+            Box::new(mock_with(&configs)),
+            Box::new(store),
+            true,
+            true,
+        )
+        .with_forwarding(Box::new(fwd));
+        service.restore_from_store().unwrap();
+        let configs = configs.lock().unwrap();
+        assert_eq!(configs.len(), 1, "eth1 has nothing enabled");
+        let (mode, urpf) = (configs["eth0"].mode, configs["eth0"].urpf_mode);
+        assert_eq!((mode, urpf), (FIB_FORWARD_ENABLED, URPF_STRICT));
+    }
+
+    /// Knowing the configuration is not enough: the programs only record flows
+    /// once the flow cache is enabled in this run's maps.
+    #[test]
+    #[cfg(feature = "ipfix")]
+    fn flow_export_is_restored() {
+        use crate::server::state_store::InMemoryStateStore;
+        for enabled in [true, false] {
+            let store = InMemoryStateStore::new();
+            store
+                .save_flow_export(&FlowExportConfig {
+                    enabled,
+                    collector_host: "192.0.2.1".to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut mock = create_mock_with_loaded_programs();
+            mock.expect_set_flow_cache_config()
+                .withf(|c| c.enabled == FLOW_CACHE_ENABLED)
+                .times(usize::from(enabled))
+                .returning(|_| Ok(()));
+            mock.expect_finish_takeover().return_const(());
+            let mut service =
+                PolicyService::new_with_state(Box::new(mock), Box::new(store), true, true);
+            service.restore_from_store().unwrap();
+            let config = service.get_flow_export_config();
+            assert_eq!(config.enabled, enabled);
+            assert_eq!(config.collector_host, "192.0.2.1");
+        }
+    }
+
     // ── Per-interface Suricata inspection ────────────────────────────────────
 
     #[test]
@@ -3090,7 +3275,7 @@ mod tests {
         /// A previous run's programs may still be attached and enforcing at
         /// startup.  Attaching replaces them, so it must come after the rules
         /// and default actions are in the new maps, or traffic would pass
-        /// unfiltered in between.
+        /// unfiltered in between.  The same goes for uRPF.
         #[test]
         fn restore_attaches_only_after_the_policy_is_in_the_maps() {
             use crate::server::state_store::{InMemoryStateStore, StateStore};
@@ -3108,6 +3293,12 @@ mod tests {
                 .times(1)
                 .in_sequence(&mut seq)
                 .returning(|_, _, _, _| Ok(()));
+            mock.expect_get_fib_config()
+                .returning(|_| Ok(FibConfig::default()));
+            mock.expect_set_fib_config()
+                .times(1)
+                .in_sequence(&mut seq)
+                .returning(|_, _| Ok(()));
             mock.expect_attach_ingress()
                 .times(1)
                 .in_sequence(&mut seq)
@@ -3144,8 +3335,10 @@ mod tests {
                         expires_after_secs: None,
                         schedule: None,
                     },
+                    None,
                 )
                 .unwrap();
+            store.save_urpf("lo", URPF_STRICT).unwrap();
 
             let mut service =
                 PolicyService::new_with_state(Box::new(mock), Box::new(store), false, false);
@@ -4112,7 +4305,7 @@ mod tests {
                 expires_after_secs: None,
                 schedule: None,
             };
-            store.save_rule(12345, &params).unwrap();
+            store.save_rule(12345, &params, None).unwrap();
             assert_eq!(store.load_rules().unwrap().len(), 1);
 
             let mut service =
@@ -4853,7 +5046,7 @@ mod tests {
             let mut service = dup_inactive_mock(1);
             register_inactive_scheduled(&mut service, dup_test_params(111));
             service
-                .add_rule_inner(dup_test_params(111), RuleOrigin::New)
+                .add_rule_inner(dup_test_params(111), RuleOrigin::New, None)
                 .unwrap();
         }
 
@@ -5626,6 +5819,95 @@ mod tests {
             }
         }
 
+        // ── TTL rules across a restart ──────────────────────────────────────
+
+        /// Restore a 60-second rule that ends at `expires_at`, at `now`.
+        /// Returns the service and the time its timer was set to.
+        fn restore_ttl_rule(
+            expires_at: Option<DateTime<Utc>>,
+            now: DateTime<Utc>,
+        ) -> (PolicyService, Option<std::time::Duration>) {
+            let store = crate::server::state_store::InMemoryStateStore::new();
+            store.save_rule(5, &pass_rule_params(), expires_at).unwrap();
+            let mut mock = mock_for_add();
+            mock.expect_finish_takeover().return_const(());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut service =
+                PolicyService::new_with_state(Box::new(mock), Box::new(store), true, true)
+                    .with_clock(Box::new(MockClock { now }))
+                    .with_timer_sender(tx);
+            let start = tokio::time::Instant::now();
+            service.restore_from_store().unwrap();
+            let timer = match rx.try_recv() {
+                Ok(QueueCmd::Insert { rule_id: 5, at }) => Some(at - start),
+                _ => None,
+            };
+            (service, timer)
+        }
+
+        fn saved_end(service: &PolicyService) -> Vec<Option<DateTime<Utc>>> {
+            let rules = service.state_store_for_test().load_rules().unwrap();
+            rules.iter().map(|r| r.expires_at).collect()
+        }
+
+        fn assert_about(timer: Option<std::time::Duration>, secs: u64) {
+            let t = timer.expect("no timer set").as_secs_f64();
+            assert!((t - secs as f64).abs() < 5.0, "timer after {t}s");
+        }
+
+        #[test]
+        fn test_restored_ttl_rule_keeps_its_end() {
+            let now = Utc.with_ymd_and_hms(2024, 1, 8, 12, 0, 0).unwrap();
+            let end = now + chrono::Duration::seconds(20);
+            let (service, timer) = restore_ttl_rule(Some(end), now);
+            assert_about(timer, 20);
+            assert_eq!(saved_end(&service), vec![Some(end)]);
+            assert!(matches!(
+                service.list_managed_rules()[0].lifecycle,
+                RuleLifecycleKind::Ttl { expires_at } if expires_at == end
+            ));
+        }
+
+        #[test]
+        fn test_ttl_rule_that_ended_while_stopped_is_dropped() {
+            let now = Utc.with_ymd_and_hms(2024, 1, 8, 12, 0, 0).unwrap();
+            let (service, timer) = restore_ttl_rule(Some(now), now);
+            assert!(timer.is_none());
+            assert!(service.list_managed_rules().is_empty());
+            assert!(saved_end(&service).is_empty());
+        }
+
+        /// Saved by a version that didn't save the end: starts over once.
+        #[test]
+        fn test_restored_ttl_rule_without_end_gets_one() {
+            let now = Utc.with_ymd_and_hms(2024, 1, 8, 12, 0, 0).unwrap();
+            let (service, timer) = restore_ttl_rule(None, now);
+            assert_about(timer, 60);
+            let end = now + chrono::Duration::seconds(60);
+            assert_eq!(saved_end(&service), vec![Some(end)]);
+        }
+
+        /// The clock can be years behind until it is synchronised.  The saved
+        /// end stays right for the next restart.
+        #[test]
+        fn test_restored_ttl_rule_with_a_clock_far_behind() {
+            let end = Utc.with_ymd_and_hms(2024, 1, 8, 12, 0, 20).unwrap();
+            let now = Utc.with_ymd_and_hms(2000, 1, 1, 0, 0, 0).unwrap();
+            let (service, timer) = restore_ttl_rule(Some(end), now);
+            assert_about(timer, 60);
+            assert_eq!(saved_end(&service), vec![Some(end)]);
+        }
+
+        #[test]
+        fn test_new_ttl_rule_saves_its_end() {
+            let now = Utc.with_ymd_and_hms(2024, 1, 8, 12, 0, 0).unwrap();
+            let mut service = PolicyService::new(Box::new(mock_for_add()))
+                .with_clock(Box::new(MockClock { now }));
+            service.add_rule(pass_rule_params()).unwrap();
+            let end = now + chrono::Duration::seconds(60);
+            assert_eq!(saved_end(&service), vec![Some(end)]);
+        }
+
         // ── add_rule with TTL ────────────────────────────────────────────────
 
         #[test]
@@ -6386,7 +6668,7 @@ mod tests {
         #[test]
         fn saved_rule_is_kept_for_the_family_that_works() {
             let store = InMemoryStateStore::new();
-            store.save_rule(1, &rule(1, None, "tcp")).unwrap();
+            store.save_rule(1, &rule(1, None, "tcp"), None).unwrap();
             let (mut service, maps) = service_with(store);
             maps.lock().unwrap().v6_full = true;
             service.restore_from_store().unwrap();

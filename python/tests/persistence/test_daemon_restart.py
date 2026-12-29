@@ -323,3 +323,56 @@ def test_scheduled_rule_outside_its_window_survives_restart(
     managed = {r.rule_id: r for r in engine.managed_rules(direction="ingress")}
     assert 506 in managed, f"scheduled rule lost in the restart: {managed}"
     assert managed[506].rule_state == "inactive"
+
+
+def _add_ttl_rule(client, iface, client_ip, rule_id: int, seconds: int) -> None:
+    _add(
+        client,
+        iface,
+        "ingress",
+        rule_id,
+        src=f"{client_ip}/32",
+        protocol="icmp",
+        expires_after_secs=seconds,
+    )
+
+
+def test_ttl_rule_keeps_its_end(
+    nodes, engine, server_interface, server_ip_v4, client_ip_v4
+):
+    """The time that has passed before the restart counts."""
+    server, client = nodes["server"], nodes["client"]
+    start = time.monotonic()
+    _add_ttl_rule(engine, server_interface.if_name, client_ip_v4, 507, 40)
+
+    def end():
+        rules = {r.rule_id: r for r in engine.managed_rules(direction="ingress")}
+        return rules[507].expires_at_ms if 507 in rules else None
+
+    before = end()
+    assert before is not None
+    time.sleep(15)
+    server.ssh_command("sudo systemctl restart policy-engine", timeout=30)
+    _wait_for_policy_engine_http(server)
+    assert end() == before
+    assert not _pings_answered(client, server_ip_v4)
+    assert time.monotonic() - start < 38, "too slow to tell"
+    # With its full time starting over, it would last until 55 s or later.
+    time.sleep(max(0, start + 45 - time.monotonic()))
+    assert end() is None
+    assert _pings_answered(client, server_ip_v4)
+
+
+def test_ttl_rule_that_ends_while_stopped(
+    nodes, engine, server_interface, server_ip_v4, client_ip_v4
+):
+    server, client = nodes["server"], nodes["client"]
+    _add_ttl_rule(engine, server_interface.if_name, client_ip_v4, 508, 5)
+    server.ssh_command("sudo systemctl stop policy-engine", timeout=30)
+    _wait_until_down(server)
+    time.sleep(6)
+    server.ssh_command("sudo systemctl start policy-engine", timeout=30)
+    _wait_for_policy_engine_http(server)
+    assert _rule_ids(engine, "ingress") == set()
+    assert not engine.managed_rules(direction="ingress")
+    assert _pings_answered(client, server_ip_v4)

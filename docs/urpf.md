@@ -65,11 +65,11 @@ TC egress-only interface) with an explicit error.
 The per-interface uRPF mode is stored alongside the FIB-forwarding mode in the
 shared `fib_config_map` BPF hash map (keyed by ifindex, pinned under
 `/sys/fs/bpf/policy_engine/`). A single map lookup therefore covers both XDP
-ingress features. The entry survives policy-engine restarts as long as the
-pinned BPF state is intact; after a BPF program upgrade the configuration must
-be reapplied. The controller also persists the per-interface uRPF mode in its
-SQLite store (`node_interfaces.urpf_mode`) and re-pushes it to the agent after a
-restart.
+ingress features. The setting is also saved in
+`/var/lib/policy-engine/state.json`, from where it is restored at every start,
+upgrades and reboots included. The controller also persists the per-interface
+uRPF mode in its SQLite store (`node_interfaces.urpf_mode`) and re-pushes it to
+the agent after a restart.
 
 ## Metrics
 

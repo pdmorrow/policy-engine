@@ -426,10 +426,9 @@ appears.
 ## Persistence
 
 The flow export configuration (enabled state, collector address, timeouts) is
-persisted to `/var/run/policy-engine/flow_export_config.json` on every change
-and reloaded on daemon startup. The BPF flow cache maps are pinned at
-`/sys/fs/bpf/policy_engine/flow_cache` and `tc_flow_cache` and survive
-policy-engine restarts as long as the BPF program version has not changed.
+saved in `/var/lib/policy-engine/state.json` on every change and restored on
+daemon startup, also after an upgrade or a reboot. Flows that are in the BPF flow
+cache when the daemon stops are not exported: every start begins with empty maps.
 
 ## Clock note
 

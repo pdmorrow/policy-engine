@@ -232,3 +232,9 @@ def cleared_stats(policy_client, node_interfaces):
         except Exception:
             pass  # Stats may not exist if interface not yet attached
     yield
+
+
+def restart_policy_engine(node) -> None:
+    status = restart_service(node, "policy-engine")
+    assert status.is_healthy, status.status_text
+    _wait_for_policy_engine_http(node)

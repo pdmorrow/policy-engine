@@ -3,10 +3,10 @@
 
 //! Rule registry — tracks managed rules with TTL or weekly schedules.
 //!
-//! Rules in this registry are persisted in-memory only; they do not survive
-//! server restarts.  The [`RuleRegistry`] is purely a data store; callers
-//! (i.e. [`PolicyService`]) are responsible for actually installing or removing
-//! rules from the BPF maps.
+//! The registry itself is in-memory only.  At startup, [`PolicyService`] fills it
+//! again from the saved rules.  The [`RuleRegistry`] is purely a data store;
+//! callers (i.e. [`PolicyService`]) are responsible for actually installing or
+//! removing rules from the BPF maps.
 
 use chrono::{DateTime, Datelike, Timelike, Utc, Weekday};
 use std::collections::HashMap;

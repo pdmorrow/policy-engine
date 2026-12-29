@@ -127,8 +127,9 @@ Every start works the same way, whether after a restart, an upgrade, a crash or 
 1. **Load.** The daemon removes the previous run's pins and loads its own programs with new, empty
    maps. Programs that are still attached are not touched: they and their maps stay in the kernel
    and keep enforcing the rules they have.
-2. **Fill.** `restore_from_store()` puts the default actions and rules from `state.json` into the
-   new maps.
+2. **Fill.** `restore_from_store()` puts the default actions, rules, uRPF, XDP forwarding and IPFIX
+   settings from `state.json` into the new maps. A rule with a TTL keeps its end time, and is dropped
+   if that has passed.
 3. **Swap.** It then attaches the new programs. XDP programs are replaced in one step. For TC, the
    new program is added and the old one removed, so there is always one in place.
 4. **Clean up.** `finish_takeover()` detaches old programs from interfaces that were not attached
@@ -147,8 +148,6 @@ What does not carry over:
   opened in the few milliseconds around the swap, the new programs can't tell the SNI, so the other
   rules and the default action decide. A connection to a blocked name can slip through that way, and
   an open connection that only an SNI rule allows is cut off.
-- uRPF and FIB forwarding settings are not in `state.json`. They have to be set again after any
-  restart.
 
 ---
 
@@ -192,7 +191,7 @@ display it.
 | `/var/run/policy_engine/` | Attachment metadata | No (tmpfs) |
 | `/var/run/policy_engine/xdp_mode_<ifname>` | XDP mode for interface | No |
 | `/var/run/policy_engine/tc_egress_<ifname>` | TC attachment record | No |
-| `/var/lib/policy-engine/state.json` | Persisted rule + attachment state (incl. stop behavior) | **Yes** |
+| `/var/lib/policy-engine/state.json` | Persisted rules, attachments and settings (incl. stop behavior, uRPF, XDP forwarding, IPFIX) | **Yes** |
 
 ---
 

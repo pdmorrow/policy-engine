@@ -18,6 +18,7 @@ import logging
 import pytest
 
 from policy_engine_client.engine.graphql.client import AddRuleOptions
+from tests.xdp_forwarding.conftest import restart_policy_engine
 
 logger = logging.getLogger(__name__)
 
@@ -406,3 +407,20 @@ class TestXdpFibForwarding:
             f"Fallback test: first_pkt fib_fallback={stats_after_first.fib_fallback_packets}, "
             f"after ARP fib_forwarded={stats_after_more.fib_forwarded_packets}"
         )
+
+    def test_fib_forwarding_survives_restart(
+        self, nodes, node_interfaces, policy_client, attached_interfaces, fib_enabled
+    ):
+        """After a restart, packets are still forwarded at the XDP layer."""
+        iface = self._transit_net1_iface(node_interfaces)
+        restart_policy_engine(nodes["transit"])
+        listed = dict(policy_client.list_fib_forwarding())
+        assert all(listed.get(i) for i in attached_interfaces.values()), listed
+
+        server_ip = self._server_ip(node_interfaces)
+        _ping(nodes["client"], server_ip, count=1)  # ARP
+        time.sleep(_ARP_SETTLE_SECONDS)
+        policy_client.clear_global_stats(iface, direction="ingress")
+        assert _ping(nodes["client"], server_ip)
+        stats = self._get_ingress_stats(policy_client, node_interfaces)
+        assert stats.fib_forwarded_packets > 0

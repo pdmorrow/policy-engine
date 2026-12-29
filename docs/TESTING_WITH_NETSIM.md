@@ -319,7 +319,7 @@ poetry run pytest python/tests/persistence/ -v \
     --package-dir ..
 ```
 
-**Test file:** `test_state_persistence.py`
+**Test files:** `test_state_persistence.py` (reboots), `test_daemon_restart.py` (restarts and crashes)
 
 What is tested:
 - Add rules, attach interfaces, set default actions
@@ -327,6 +327,8 @@ What is tested:
 - Verify all rules are restored from `/var/lib/policy-engine/state.json`
 - Verify XDP/TC programs are re-attached to the same interfaces
 - Verify default actions are restored
+- Verify uRPF, XDP forwarding and, with an IPFIX package, flow export settings are restored
+- Verify TTL rules keep their end time
 - Traffic enforcement works immediately after restart without manual reconfiguration
 
 ---

@@ -284,3 +284,76 @@ class TestStatePersistenceAfterReboot:
         # Cleanup
         policy_client.flush_rules(direction="ingress")
         policy_client.detach_ingress(iface_name)
+
+    def test_interface_settings_and_ttl_survive_reboot(
+        self,
+        nodes,
+        graphql_policy_client,
+        server_interface,
+        client_ip_v4,
+        configure_node_interfaces,
+    ):
+        """
+        uRPF, XDP forwarding, the end of a TTL rule and (with an IPFIX package)
+        flow export are as they were.  A reboot also resets the forwarding
+        sysctl that uRPF and XDP forwarding need.
+        """
+        from policy_engine_client.engine.cli.client import (
+            AddRuleOptions,
+            PolicyAction,
+            Protocol,
+        )
+
+        server = nodes["server"]
+        policy_client = graphql_policy_client
+        iface = server_interface.if_name
+        ipfix = policy_client.server_features().ipfix
+        assert policy_client.attach_ingress(iface).success
+        try:
+            assert policy_client.set_urpf(iface, "loose").success
+            assert policy_client.set_fib_forwarding(iface, enabled=True).success
+            result = policy_client.add_rule(
+                AddRuleOptions(
+                    interface=iface,
+                    src=f"{client_ip_v4}/32",
+                    protocol=Protocol.UDP,
+                    actions=[(PolicyAction.DROP, 0)],
+                    rule_id=601,
+                    expires_after_secs=3600,
+                ),
+                direction="ingress",
+            )
+            assert result.success, result.message
+            if ipfix:
+                assert policy_client.configure_flow_export(
+                    enabled=True, collector_host="10.0.0.1", collector_port=9995
+                ).success
+
+            def settings():
+                flow = policy_client.get_flow_export_status() if ipfix else None
+                return {
+                    "urpf": policy_client.get_urpf(iface).upper(),
+                    "fib": dict(policy_client.list_fib_forwarding()).get(iface),
+                    "ttl": [
+                        (r.rule_id, r.expires_at_ms)
+                        for r in policy_client.managed_rules(direction="ingress")
+                    ],
+                    "sysctl": server.ssh_command(
+                        f"cat /proc/sys/net/ipv4/conf/{iface}/forwarding"
+                    ).strip(),
+                    "flow": flow
+                    and (flow.enabled, flow.collector_host, flow.collector_port),
+                }
+
+            before = settings()
+            assert before["urpf"] == "LOOSE" and before["fib"] and before["ttl"]
+            reboot_node_and_wait(server, ssh_reconnect_timeout=120)
+            _wait_for_policy_engine_http(server, timeout=90)
+            assert settings() == before
+        finally:
+            policy_client.set_urpf(iface, "off")
+            policy_client.set_fib_forwarding(iface, enabled=False)
+            if ipfix:
+                policy_client.configure_flow_export(enabled=False)
+            policy_client.flush_rules(direction="ingress")
+            policy_client.detach_ingress(iface)
