@@ -49,7 +49,7 @@ _QUIC_SCRIPT_REMOTE = "/usr/local/bin/quic_sni_send.py"
 
 # Passive TCP listener used by the scapy TLS sender so the kernel three-way
 # handshake completes and the ClientHello segment actually leaves the NIC.
-# The listener accept-and-closes on every connection — we never need to
+# The listener reads until the client is done and closes — we never need to
 # answer the TLS handshake; the BPF SNI inspector runs on the data segment
 # regardless.
 _LISTENER_SCRIPT = """
@@ -68,7 +68,8 @@ while True:
         # verdict) can't wedge this single-threaded loop for the whole suite.
         c.settimeout(2.0)
         try:
-            c.recv(4096)
+            while c.recv(4096):
+                pass
         except OSError:
             pass
         c.close()
@@ -433,6 +434,8 @@ def _tls_send_fn(node, name: str) -> Callable:
         no_sni: bool = False,
         split: int = 0,
         raw: Union[str, None] = None,
+        repeat: int = 1,
+        abort: bool = False,
     ) -> str:
         cmd = f"python3 {_TLS_SCRIPT_REMOTE} {target_ip} {target_port} {sni}"
         if dstopts:
@@ -448,6 +451,10 @@ def _tls_send_fn(node, name: str) -> Callable:
             cmd += f" --split {split}"
         if raw is not None:
             cmd += f" --raw {shlex.quote(raw)}"
+        if repeat > 1:
+            cmd += f" --repeat {repeat}"
+        if abort:
+            cmd += " --abort"
         out = _run_sender(node, cmd)
         logger.info(f"tls_sni_send ({name}): {out.strip()}")
         return out
@@ -488,6 +495,7 @@ def quic_sender(nodes, aioquic_installed) -> Iterator[Callable]:
         *,
         version: str = "v1",
         src_port: int = 0,
+        other_dcid: bool = False,
     ) -> str:
         cmd = (
             f"python3 {_QUIC_SCRIPT_REMOTE} {target_ip} {target_port} {sni} "
@@ -495,6 +503,8 @@ def quic_sender(nodes, aioquic_installed) -> Iterator[Callable]:
         )
         if src_port:
             cmd += f" --src-port {src_port}"
+        if other_dcid:
+            cmd += " --other-dcid"
         out = _run_sender(server, cmd)
         logger.info(f"quic_sni_send: {out.strip()}")
         return out
@@ -521,6 +531,7 @@ def quic_sender_ingress(nodes, install_packages) -> Iterator[Callable]:
         *,
         version: str = "v1",
         src_port: int = 0,
+        other_dcid: bool = False,
     ) -> str:
         cmd = (
             f"python3 {_QUIC_SCRIPT_REMOTE} {target_ip} {target_port} {sni} "
@@ -528,6 +539,8 @@ def quic_sender_ingress(nodes, install_packages) -> Iterator[Callable]:
         )
         if src_port:
             cmd += f" --src-port {src_port}"
+        if other_dcid:
+            cmd += " --other-dcid"
         out = _run_sender(client, cmd)
         logger.info(f"quic_sni_send (ingress): {out.strip()}")
         return out

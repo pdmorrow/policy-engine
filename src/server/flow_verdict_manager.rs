@@ -115,7 +115,8 @@ pub fn enforce_alert(
 
     let now_ns = monotonic_now_ns();
     let verdict = FlowVerdict {
-        action: PolicyAction::Drop as u32,
+        action: PolicyAction::Drop as u16,
+        flags: 0,
         mac_tag: 0,
         timestamp_ns: now_ns,
         expires_ns: now_ns + verdict_ttl_ns,
@@ -391,7 +392,7 @@ mod tests {
             .withf(|key, verdict, direction| {
                 let (sport, dport, ifindex) = (key.sport, key.dport, key.ifindex);
                 let action = verdict.action;
-                action == PolicyAction::Drop as u32
+                action == PolicyAction::Drop as u16
                     && match direction {
                         Direction::Ingress => sport == 12345 && dport == 80 && ifindex == 2,
                         Direction::Egress => sport == 80 && dport == 12345 && ifindex == 3,

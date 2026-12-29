@@ -163,7 +163,7 @@ fn verdict_seed_path_reaches_bpf_adaptor() {
     let mut mock = MockBpfOperations::new();
     mock.expect_update_flow_verdict()
         .withf(|_, v, dir| {
-            *dir == Direction::Ingress && v.action == PolicyAction::Pass as u32 && v.expires_ns > 0
+            *dir == Direction::Ingress && v.action == PolicyAction::Pass as u16 && v.expires_ns > 0
         })
         .times(1)
         .returning(|_, _, _| Ok(()));
@@ -177,7 +177,8 @@ fn verdict_seed_path_reaches_bpf_adaptor() {
     key.af = AF_INET;
 
     let verdict = FlowVerdict {
-        action: PolicyAction::Pass as u32,
+        action: PolicyAction::Pass as u16,
+        flags: 0,
         mac_tag: 0,
         timestamp_ns: 100,
         expires_ns: 100 + 600_000_000_000, // 10 min — matches QUIC_VERDICT_TTL_NS

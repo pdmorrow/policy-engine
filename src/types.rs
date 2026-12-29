@@ -533,14 +533,24 @@ impl fmt::Debug for FlowVerdictKey {
 
 unsafe impl plain::Plain for FlowVerdictKey {}
 
+/// `FlowVerdict::flags`: decided by a connection's SNI (TLS or QUIC), so the
+/// first packet of the next connection on the 5-tuple does not use it.  Must
+/// match FV_FLAG_SNI in policy_common.h.
+pub const FV_FLAG_SNI: u16 = 1 << 0;
+
 /// Flow verdict value (must match BPF struct layout)
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct FlowVerdict {
-    pub action: u32,
+    pub action: u16,
+    /// `FV_FLAG_*`
+    pub flags: u16,
     /// 0, or the keyed tag of the L2 addresses an SNI/QUIC verdict was decided
     /// for (`flow_mac_tag` in policy_common.h): frames from other MACs miss it.
     pub mac_tag: u32,
+    /// When the verdict was set.  With `FV_FLAG_SNI`, the connection it was
+    /// decided for instead (`flow_verdict.conn_tag` in policy_common.h): see
+    /// `quic_conn_tag`, 0 for TCP.
     pub timestamp_ns: u64,
     pub expires_ns: u64,
     pub packets: u64,
@@ -554,6 +564,9 @@ pub struct FlowVerdict {
     pub rule_id: u64,
 }
 
+const _: () = assert!(std::mem::size_of::<FlowVerdict>() == 56);
+const _: () = assert!(std::mem::offset_of!(FlowVerdict, mac_tag) == 4);
+
 impl FlowVerdict {
     pub fn as_bytes(&self) -> &[u8] {
         unsafe {
@@ -565,7 +578,8 @@ impl FlowVerdict {
 impl fmt::Debug for FlowVerdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FlowVerdict")
-            .field("action", &PolicyAction::from(self.action))
+            .field("action", &PolicyAction::from(u32::from(self.action)))
+            .field("flags", &self.flags)
             .field("mac_tag", &self.mac_tag)
             .field("timestamp_ns", &self.timestamp_ns)
             .field("expires_ns", &self.expires_ns)
@@ -2521,7 +2535,8 @@ mod tests {
         #[test]
         fn flow_verdict_debug() {
             let v = FlowVerdict {
-                action: PolicyAction::Drop as u32,
+                action: PolicyAction::Drop as u16,
+                flags: 0,
                 mac_tag: 0,
                 timestamp_ns: 12345,
                 expires_ns: 99999,

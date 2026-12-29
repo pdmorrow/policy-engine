@@ -11,6 +11,7 @@ on-the-wire QUIC traffic.
 
 Usage:
     quic_sni_send.py <server_ip> <server_port> <sni> [--version v1|v2]
+                     [--src-port N] [--other-dcid]
 
 The script uses aioquic to construct a valid client Initial packet (long
 header, chosen version, DCID, encrypted ClientHello with the supplied
@@ -18,10 +19,16 @@ server_name extension) and sends it via a UDP socket.  We do not wait
 for a server response — the policy-engine inspector only needs the
 Initial to cross the inspected interface.
 
+`--other-dcid` puts another Destination Connection ID into the packet than the
+one its keys come from, which makes it undecryptable: that is what a client's
+Initials look like to an observer once the server has answered.
+
 Exits 0 on send success, 1 on any failure.
 """
 
 import argparse
+import ipaddress
+import os
 import socket
 import ssl
 import sys
@@ -59,6 +66,11 @@ def main() -> int:
         help="Bind the source UDP port (0 = ephemeral). Used to drive distinct "
         "5-tuples for verdict-cache tests.",
     )
+    parser.add_argument(
+        "--other-dcid",
+        action="store_true",
+        help="Replace the DCID after encryption (packet can't be decrypted).",
+    )
     args = parser.parse_args()
 
     config = QuicConfiguration(
@@ -83,7 +95,15 @@ def main() -> int:
         print("aioquic produced no datagrams to send", file=sys.stderr)
         return 1
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    if args.other_dcid:
+        # Long header: flags (1), version (4), DCID length (1), DCID.
+        datagrams = [
+            (data[:6] + os.urandom(data[5]) + data[6 + data[5] :], addr)
+            for data, addr in datagrams
+        ]
+
+    v6 = ipaddress.ip_address(args.server_ip).version == 6
+    sock = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_DGRAM)
     if args.src_port:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("", args.src_port))

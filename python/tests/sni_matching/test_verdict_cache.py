@@ -6,7 +6,7 @@ Verdict-cache fast-path behaviour.
 After the SNI inspector decides a verdict on a flow it writes a verdict
 into the verdict cache with the 10-minute SNI/QUIC TTL
 (SNI_VERDICT_TTL_NS / QUIC_VERDICT_TTL_NS).  Subsequent packets on the
-same 5-tuple short-circuit in BPF without re-running the SNI tail call
+same connection short-circuit in BPF without re-running the SNI tail call
 (TCP) or re-emitting a ringbuf event (QUIC) — that's the whole point of
 the cache.
 
@@ -31,6 +31,7 @@ import pytest
 
 from policy_engine_client.engine.cli.client import AddRuleOptions
 from tests.sni_matching.helpers import (
+    rule_packets,
     wait_for_verdict_entry,
     wait_for_verdict_evicted,
     wait_verdicts,
@@ -141,7 +142,7 @@ class TestTcpVerdictCacheFastPath:
             f"Expected at least 3 new verdicts across 3 distinct TCP flows; got {grew}"
         )
 
-    def test_same_5tuple_inspects_once(
+    def test_same_connection_inspects_once(
         self,
         policy_client,
         attached_egress,
@@ -151,16 +152,12 @@ class TestTcpVerdictCacheFastPath:
         server_network_v4,
     ):
         """
-        Repeated ClientHellos on the same source port must hit the cached
-        verdict on every packet after the first, so ``rule_stats.packets``
-        increments at most once across N sends.  Without the in-kernel cache
-        write each send re-runs ``tc_sni_inspect`` and the counter grows
-        linearly with the send count.
+        Later segments of a connection must hit the cached verdict, so of three
+        ClientHellos sent on one connection only the first is inspected and
+        counted by the rule.
 
-        Uses a LOG (non-terminal) action so the cached verdict is PASS;
-        DROP would block the SYN of subsequent sends at the L4 cache check
-        and ``connect()`` would never complete, masking the very behaviour
-        under test.
+        Uses a LOG (non-terminal) action so the cached verdict is PASS and the
+        segments aren't retransmitted.
         """
         sni = "cache-tcp-same.example"
         rule_id = 930_004
@@ -179,26 +176,13 @@ class TestTcpVerdictCacheFastPath:
         assert r.success, f"add_rule failed: {r.message}"
         policy_client.clear_rule_stats(rule_id=rule_id, direction="egress")
 
-        src_port = 50301
-        sends = 3
-        for _ in range(sends):
-            tls_sender(str(client_ip_v4), _DPORT, sni, src_port=src_port)
-            time.sleep(0.15)
+        tls_sender(str(client_ip_v4), _DPORT, sni, src_port=50301, repeat=3)
 
         # Give the engine a moment to surface the latest rule_stats.
         time.sleep(0.5)
-        stats = policy_client.get_rule_stats(rule_id=rule_id, direction="egress")
-        pkts = (
-            stats.rules[0].stats.packets if stats.rules and stats.rules[0].stats else 0
-        )
-        logger.info(f"same-5-tuple TCP rule_stats.packets after {sends} sends: {pkts}")
-        assert pkts >= 1, (
-            "First ClientHello on this flow should have advanced rule_stats."
-        )
-        assert pkts < sends, (
-            f"Verdict cache did not short-circuit subsequent sends — "
-            f"rule_stats.packets={pkts} after {sends} sends (expected < {sends})."
-        )
+        pkts = rule_packets(policy_client, rule_id)
+        logger.info(f"rule_stats.packets after 3 ClientHellos on 1 connection: {pkts}")
+        assert pkts == 1, f"expected only the first to be inspected, got {pkts}"
 
 
 class TestVerdictCacheListing:

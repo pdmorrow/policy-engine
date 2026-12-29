@@ -35,15 +35,14 @@ use crate::paths::BPF_PIN_PATH;
 use crate::server::policy_service::PolicyService;
 use crate::server::quic_initial;
 use crate::types::{
-    Direction, FlowVerdict, FlowVerdictKey, PolicyAction as PolicyActionEnum, AF_INET,
+    Direction, FlowVerdict, FlowVerdictKey, PolicyAction as PolicyActionEnum, AF_INET, FV_FLAG_SNI,
 };
 use crate::{PolicyAction, Protocol};
 
 /// PASS/DROP verdict TTL written after a successful Initial SNI extraction.
-/// 10 minutes — a QUIC/SNI verdict is keyed by the 5-tuple but decided by the
-/// SNI hostname (not part of the key), so a reused 5-tuple can carry a different
-/// hostname; a bounded TTL caps that staleness (rule-change flushing does not
-/// cover it). Kept in sync with SNI_VERDICT_TTL_NS in
+/// 10 minutes, to reclaim the entries of finished connections.  A new connection
+/// on the same 5-tuple is inspected again whatever the age of the verdict: see
+/// [`quic_conn_tag`].  Kept in sync with SNI_VERDICT_TTL_NS in
 /// src/bpf/include/policy_common.h.
 const QUIC_VERDICT_TTL_NS: u64 = 600_000_000_000;
 
@@ -545,8 +544,6 @@ async fn quic_inspect_consumer(
             maybe_sample = rx.recv() => {
                 let Some(sample) = maybe_sample else { break };
                 if let Err(e) = process_quic_sample(&sample, &service, &mut reasm, &tx, &mut last_log_ns).await {
-                    // Decryption can legitimately fail (corrupted Initial, server-
-                    // sent Initial reaching us by mistake, future version).
                     warn!(
                         "quic_inspect: dropped sample (dir={:?}, version=0x{:08x}): {:#}",
                         sample.direction, sample.version, e
@@ -598,7 +595,23 @@ async fn process_quic_sample(
     last_log_ns: &mut std::collections::HashMap<u64, u64>,
 ) -> anyhow::Result<()> {
     let key = reassembly_key_for(sample);
-    let outcome = reasm.add_packet(key, &sample.payload, sample.version)?;
+    let outcome = match reasm.add_packet(key, &sample.payload, sample.version) {
+        Ok(outcome) => outcome,
+        // Expected for the Initials a client sends once the server has answered:
+        // they carry the server's connection ID, but the keys come from the
+        // client's first one.  The data plane can't tell them from the start of
+        // a new connection (`fv_new_connection` in policy_common.h).  The flow
+        // keeps the verdict it has.
+        Err(e) => {
+            log::debug!(
+                "quic_inspect: undecryptable Initial (dir={:?}, version=0x{:08x}): {:#}",
+                sample.direction,
+                sample.version,
+                e
+            );
+            return Ok(());
+        }
+    };
 
     let sni = match outcome {
         quic_initial::ReassemblyOutcome::Sni(s) => Some(s),
@@ -719,9 +732,10 @@ async fn process_quic_sample(
     let vkey = flow_to_verdict_key(&sample.flow, sample.ifindex);
     let now_ns = monotonic_now_ns();
     let verdict = FlowVerdict {
-        action,
+        action: action as u16,
+        flags: FV_FLAG_SNI,
         mac_tag: sample.mac_tag,
-        timestamp_ns: now_ns,
+        timestamp_ns: quic_conn_tag(&sample.dcid),
         expires_ns: now_ns + QUIC_VERDICT_TTL_NS,
         packets: 0,
         bytes: 0,
@@ -747,6 +761,14 @@ async fn process_quic_sample(
         sni.as_deref().unwrap_or("<none>")
     );
     Ok(())
+}
+
+/// The connection an SNI verdict belongs to: the first 8 bytes of the client's
+/// Destination Connection ID, as the data plane reads them (`fv_new_connection`
+/// in policy_common.h).  It never compares a shorter ID, so that gets 0.
+fn quic_conn_tag(dcid: &[u8]) -> u64 {
+    dcid.first_chunk::<8>()
+        .map_or(0, |b| u64::from_ne_bytes(*b))
 }
 
 fn flow_to_verdict_key(flow: &FlowKey, ifindex: u32) -> FlowVerdictKey {
@@ -1519,7 +1541,10 @@ mod tests {
     fn expect_verdict(mock: &mut MockBpfOperations, action: PolicyAction) {
         mock.expect_update_flow_verdict()
             .withf(move |k, v, dir| {
-                v.action == action as u32
+                v.action == action as u16
+                    && v.flags == FV_FLAG_SNI
+                    // The RFC 9001 A.2 packet's DCID
+                    && v.timestamp_ns.to_ne_bytes() == [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08]
                     && k.ifindex == IFINDEX
                     && k.dport == 443
                     && *dir == Direction::Egress
@@ -1615,7 +1640,7 @@ mod tests {
         let mut mock = MockBpfOperations::new();
         expect_sni_rules(&mut mock, &[(10, "allowed.example")]);
         mock.expect_update_flow_verdict()
-            .withf(|_, v, _| v.action == PolicyAction::Drop as u32 && v.mac_tag == 0xabcd_1234)
+            .withf(|_, v, _| v.action == PolicyAction::Drop as u16 && v.mac_tag == 0xabcd_1234)
             .times(1)
             .returning(|_, _, _| Ok(()));
         let mut sample = example_com_sample(
@@ -1625,6 +1650,30 @@ mod tests {
         );
         sample.mac_tag = 0xabcd_1234;
         run(mock, sample).await;
+    }
+
+    /// The client's Initials after the server has answered can't be decrypted:
+    /// they must leave the flow's verdict alone, and aren't an error.
+    #[tokio::test]
+    async fn quic_undecryptable_initial_writes_no_verdict() {
+        let mut mock = MockBpfOperations::new();
+        mock.expect_update_flow_verdict().times(0);
+        let mut sample = example_com_sample(
+            vec![candidate(10, PolicyAction::Pass)],
+            PolicyAction::Drop,
+            20,
+        );
+        sample.payload[6..14].fill(0x5a);
+        sample.dcid.fill(0x5a);
+        run(mock, sample).await;
+    }
+
+    /// Same bytes as the data plane reads; shorter IDs are never compared.
+    #[test]
+    fn quic_conn_tag_is_the_first_8_dcid_bytes() {
+        let dcid = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        assert_eq!(quic_conn_tag(&dcid).to_ne_bytes(), dcid[..8]);
+        assert_eq!(quic_conn_tag(&dcid[..7]), 0);
     }
 
     /// A candidate whose SNI entry has since been deleted no longer applies.
