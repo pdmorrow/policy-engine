@@ -103,11 +103,13 @@ docker build \
   -t policy-engine:0.1.0-ips-ipfix ..
 ```
 
-> **Suricata inspection does not work in a container.** The engine starts and
-> stops Suricata through `systemctl`, and there is no systemd in the container,
-> so IPS/IDS cannot be enabled. Everything else in the `-ips` images works as in
-> the base image. Install the `policy-engine-ips` package on the host if you need
-> inspection.
+In a container the `-ips` variants run Suricata themselves, as there is no systemd: the
+engine starts it when IPS or IDS is enabled, starts it again if it exits, and stops it when
+inspection is disabled. Its messages appear in the container's log.
+
+The engine also runs `suricata-update` when the ruleset is missing or more than a day old.
+Mount a volume at `/var/lib/suricata` to keep the ruleset, and at
+`/etc/suricata/rules/policy-engine` to keep your own rules, when the container is replaced.
 
 ### policy-node-agent
 
