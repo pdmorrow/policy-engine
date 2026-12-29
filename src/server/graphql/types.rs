@@ -326,7 +326,9 @@ pub struct LpmRuleOutput {
     pub rule_id: ID,
     /// Network interface the rule is scoped to (empty string if unresolved).
     pub interface: String,
+    /// CIDR, or "any" for a rule that applies to every IPv4 and IPv6 address.
     pub src_prefix: String,
+    /// CIDR, or "any" for a rule that applies to every IPv4 and IPv6 address.
     pub dst_prefix: String,
     pub sport: u16,
     pub dport: u16,
@@ -411,7 +413,9 @@ pub struct ManagedRuleOutput {
     /// Interface name the rule is scoped to (e.g. "eth0"). Empty string when the
     /// interface can no longer be resolved from its ifindex (e.g. after detach).
     pub interface: String,
+    /// CIDR, or "any" for a rule that applies to every IPv4 and IPv6 address.
     pub src_prefix: String,
+    /// CIDR, or "any" for a rule that applies to every IPv4 and IPv6 address.
     pub dst_prefix: String,
     pub sport: i32,
     pub dport: i32,
@@ -436,9 +440,12 @@ pub struct AddRuleInput {
     pub interface: String,
     /// Traffic direction: INGRESS or EGRESS
     pub direction: GqlDirection,
-    /// Source IP/CIDR (e.g., "192.168.1.0/24" or "10.0.0.1/32")
+    /// Source IP/CIDR (e.g., "192.168.1.0/24" or "10.0.0.1/32"). Omitted or "any"
+    /// means any address. A rule with neither a source nor a destination applies
+    /// to IPv4 and IPv6 (`icmp`: IPv4 only, `icmpv6`: IPv6 only); with one of
+    /// them given, the other is any address of the same IP version.
     pub src: Option<String>,
-    /// Destination IP/CIDR
+    /// Destination IP/CIDR. Omitted or "any" means any address, see `src`.
     pub dst: Option<String>,
     /// Source port (0 for any)
     #[graphql(default = 0)]

@@ -387,8 +387,8 @@ export function RulesList({ inspectSupported = false }: { inspectSupported?: boo
   // Form state
   const [formData, setFormData] = useState({
     interface: '',
-    src: '0.0.0.0/0',
-    dst: '0.0.0.0/0',
+    src: '',
+    dst: '',
     sport: '',
     dport: '',
     protocol: 'any',
@@ -477,8 +477,8 @@ export function RulesList({ inspectSupported = false }: { inspectSupported?: boo
           input: {
             interface: formData.interface,
             direction: activeDirection,
-            src: formData.src || null,
-            dst: formData.dst || null,
+            src: formData.src.trim() || null,
+            dst: formData.dst.trim() || null,
             sport: formData.sport ? parseInt(formData.sport) : 0,
             dport: formData.dport ? parseInt(formData.dport) : 0,
             protocol: formData.protocol,
@@ -497,8 +497,8 @@ export function RulesList({ inspectSupported = false }: { inspectSupported?: boo
         setShowAddForm(false)
         setFormData({
           interface: '',
-          src: '0.0.0.0/0',
-          dst: '0.0.0.0/0',
+          src: '',
+          dst: '',
           sport: '',
           dport: '',
           protocol: 'any',
@@ -684,7 +684,7 @@ export function RulesList({ inspectSupported = false }: { inspectSupported?: boo
                 type="text"
                 value={formData.src}
                 onChange={(e) => setFormData({ ...formData, src: e.target.value })}
-                placeholder="0.0.0.0/0"
+                placeholder="any (IPv4 and IPv6)"
                 className="w-full px-3 py-2 bg-gray-700 rounded border border-gray-600 focus:border-blue-500 focus:outline-none text-sm"
               />
             </div>
@@ -694,7 +694,7 @@ export function RulesList({ inspectSupported = false }: { inspectSupported?: boo
                 type="text"
                 value={formData.dst}
                 onChange={(e) => setFormData({ ...formData, dst: e.target.value })}
-                placeholder="0.0.0.0/0"
+                placeholder="any (IPv4 and IPv6)"
                 className="w-full px-3 py-2 bg-gray-700 rounded border border-gray-600 focus:border-blue-500 focus:outline-none text-sm"
               />
             </div>

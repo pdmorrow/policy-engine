@@ -17,7 +17,10 @@ use tokio::sync::Mutex;
 use crate::config::AffinityPlan;
 use crate::server::audit_logger::{AuditBackend, AuditEntry, NoopAuditLogger};
 use crate::server::cpu_affinity::{self, DefaultNicSysIo, NicAffinityStore};
-use crate::server::policy_service::{AddRuleParams, DeleteRuleParams, PolicyService};
+use crate::server::policy_service::{
+    any_address_rule_ids, rule_addresses, AddRuleParams, DeleteRuleParams, PolicyService,
+    ANY_ADDRESS,
+};
 use crate::server::rule_registry::{RuleLifecycleKind, RuleState};
 #[cfg(feature = "suricata")]
 use crate::server::{EveConsumer, SuricataAlert, SuricataCoordinator, VethManager};
@@ -431,6 +434,9 @@ impl QueryRoot {
             .list_rules(dir)
             .map_err(|e| async_graphql::Error::new(format!("Failed to list rules: {}", e)))?;
 
+        // A rule for any address is installed for IPv4 and for IPv6, and listed
+        // once.
+        let any_ids = any_address_rule_ids(&v4_rules, &v6_rules);
         let mut rules = Vec::new();
 
         for (src_key, dst_key, rule) in v4_rules {
@@ -444,9 +450,17 @@ impl QueryRoot {
             } else {
                 None
             };
-            rules.push(lpm_entry_to_output_v4(&src_key, &dst_key, &rule, sni, mac));
+            let mut out = lpm_entry_to_output_v4(&src_key, &dst_key, &rule, sni, mac);
+            if any_ids.contains(&{ rule.rule_id }) {
+                out.src_prefix = ANY_ADDRESS.to_string();
+                out.dst_prefix = ANY_ADDRESS.to_string();
+            }
+            rules.push(out);
         }
         for (src_key, dst_key, rule) in v6_rules {
+            if any_ids.contains(&{ rule.rule_id }) {
+                continue;
+            }
             let sni = if rule.sni_match_type != crate::types::SNI_MATCH_NONE {
                 service.get_sni_rule(rule.rule_id, dir)
             } else {
@@ -504,9 +518,7 @@ impl QueryRoot {
             }
             let p = &rule.params;
 
-            // Derive prefix strings from params (default 0.0.0.0/0 if not set).
-            let src_prefix = p.src.clone().unwrap_or_else(|| "0.0.0.0/0".to_string());
-            let dst_prefix = p.dst.clone().unwrap_or_else(|| "0.0.0.0/0".to_string());
+            let (src_prefix, dst_prefix) = rule_addresses(p);
 
             let actions: Vec<RuleActionOutput> = p
                 .actions

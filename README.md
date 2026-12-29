@@ -313,13 +313,13 @@ See [docs/ipfix-flow-export.md](docs/ipfix-flow-export.md) for details.
 
 Rules can filter on Layer 2 source and/or destination MAC addresses in addition
 to the IP 5-tuple, giving full 7-tuple matching. MAC fields are optional —
-omitting them matches any MAC (wildcard). The IP LPM lookup still applies; use
-`0.0.0.0/0` as src/dst if the MAC is the only criterion.
+omitting them matches any MAC (wildcard). Leave out the source and destination
+address if the MAC is the only criterion: the rule then covers IPv4 and IPv6.
 
 ```bash
 # Drop inbound traffic from a specific NIC
 policy-client rule add --direction ingress \
-    --src 0.0.0.0/0 --action drop:0 \
+    --action drop:0 \
     --src-mac aa:bb:cc:dd:ee:ff
 
 # Drop inbound traffic to a specific NIC

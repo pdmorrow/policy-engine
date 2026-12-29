@@ -49,8 +49,9 @@ pub struct Rule {
 
 impl Rule {
     /// A `Display`-able, compact summary of this rule's match criteria,
-    /// e.g. `tcp dst:443 sni:*.example.com`. Catch-all CIDRs (`0.0.0.0/0`,
-    /// `::/0`) are omitted since they match anything.
+    /// e.g. `tcp dst:443 sni:*.example.com`. Catch-all CIDRs are shown as
+    /// `ipv4` (`0.0.0.0/0`) or `ipv6` (`::/0`), and left out if the other
+    /// address already says which IP version the rule is for.
     pub fn criteria(&self) -> RuleCriteria<'_> {
         RuleCriteria(self)
     }
@@ -116,15 +117,19 @@ impl std::fmt::Display for RuleCriteria<'_> {
                 parts.push(proto.to_ascii_lowercase());
             }
         }
-        if let Some(cidr) = r.src_cidr.as_deref() {
-            if !is_any_cidr(cidr) {
-                parts.push(format!("src:{cidr}"));
+        let given = [("src", &r.src_cidr), ("dst", &r.dst_cidr)]
+            .into_iter()
+            .filter_map(|(what, cidr)| Some((what, cidr.as_deref()?.trim())))
+            .filter(|(_, cidr)| !cidr.is_empty());
+        let (any, specific): (Vec<_>, Vec<_>) = given.partition(|(_, cidr)| is_any_cidr(cidr));
+        if specific.is_empty() {
+            if let Some((_, cidr)) = any.first() {
+                let version = if cidr.contains(':') { "ipv6" } else { "ipv4" };
+                parts.push(version.to_string());
             }
         }
-        if let Some(cidr) = r.dst_cidr.as_deref() {
-            if !is_any_cidr(cidr) {
-                parts.push(format!("dst:{cidr}"));
-            }
+        for (what, cidr) in specific {
+            parts.push(format!("{what}:{cidr}"));
         }
         if let Some(p) = r.src_port {
             parts.push(format!("sport:{p}"));
@@ -161,9 +166,9 @@ impl std::fmt::Display for RuleCriteria<'_> {
     }
 }
 
-/// Whether `cidr` matches every address (`0.0.0.0/0` or `::/0`).
+/// Whether `cidr` matches every address of its IP version.
 fn is_any_cidr(cidr: &str) -> bool {
-    matches!(cidr.trim(), "0.0.0.0/0" | "::/0")
+    matches!(cidr, "0.0.0.0/0" | "::/0")
 }
 
 /// A network interface discovered on a node.
@@ -376,13 +381,19 @@ mod tests {
     }
 
     #[test]
-    fn criteria_omits_catch_all_cidrs_and_any_proto() {
+    fn criteria_shortens_catch_all_cidrs_and_omits_any_proto() {
         let mut r = blank_rule();
         r.protocol = Some("tcp".into());
         r.src_cidr = Some("0.0.0.0/0".into());
-        r.dst_cidr = Some("::/0".into());
         r.dst_port = Some(443);
-        assert_eq!(r.criteria().to_string(), "tcp dport:443");
+        assert_eq!(r.criteria().to_string(), "tcp ipv4 dport:443");
+
+        r.src_cidr = None;
+        r.dst_cidr = Some("::/0".into());
+        assert_eq!(r.criteria().to_string(), "tcp ipv6 dport:443");
+
+        r.src_cidr = Some("2001:db8::/32".into());
+        assert_eq!(r.criteria().to_string(), "tcp src:2001:db8::/32 dport:443");
 
         r.protocol = Some("any".into());
         r.dst_port = None;

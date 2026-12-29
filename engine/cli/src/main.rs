@@ -231,11 +231,15 @@ enum RuleCommands {
         #[arg(long)]
         direction: String,
 
-        /// Source IP/CIDR (e.g., 192.168.1.0/24 or 10.0.0.1). Defaults to 0.0.0.0/0 (any)
+        /// Source IP/CIDR (e.g., 192.168.1.0/24 or 10.0.0.1). Defaults to any
+        /// address: IPv4 and IPv6 if --dst is left out too, else those of the
+        /// same IP version as --dst
         #[arg(long)]
         src: Option<String>,
 
-        /// Destination IP/CIDR (e.g., 192.168.1.0/24 or 10.0.0.1). Defaults to 0.0.0.0/0 (any)
+        /// Destination IP/CIDR (e.g., 192.168.1.0/24 or 10.0.0.1). Defaults to any
+        /// address: IPv4 and IPv6 if --src is left out too, else those of the
+        /// same IP version as --src
         #[arg(long)]
         dst: Option<String>,
 
@@ -1512,7 +1516,9 @@ fn handle_show(client: &PolicyClient, cmd: ShowCommands, json_output: bool) -> R
                 println!("{}", "─".repeat(80));
 
                 for rule in &rules {
-                    let ip_version = if rule.src_prefix.contains(':') {
+                    let ip_version = if rule.src_prefix == "any" {
+                        "IPv4 and IPv6"
+                    } else if rule.src_prefix.contains(':') {
                         "IPv6"
                     } else {
                         "IPv4"

@@ -24,11 +24,14 @@ input AddRuleInput {
 	"""
 	direction: GqlDirection!
 	"""
-	Source IP/CIDR (e.g., "192.168.1.0/24" or "10.0.0.1/32")
+	Source IP/CIDR (e.g., "192.168.1.0/24" or "10.0.0.1/32"). Omitted or "any"
+	means any address. A rule with neither a source nor a destination applies
+	to IPv4 and IPv6 (`icmp`: IPv4 only, `icmpv6`: IPv6 only); with one of
+	them given, the other is any address of the same IP version.
 	"""
 	src: String
 	"""
-	Destination IP/CIDR
+	Destination IP/CIDR. Omitted or "any" means any address, see `src`.
 	"""
 	dst: String
 	"""
@@ -455,7 +458,13 @@ type LpmRuleOutput {
 	Network interface the rule is scoped to (empty string if unresolved).
 	"""
 	interface: String!
+	"""
+	CIDR, or "any" for a rule that applies to every IPv4 and IPv6 address.
+	"""
 	srcPrefix: String!
+	"""
+	CIDR, or "any" for a rule that applies to every IPv4 and IPv6 address.
+	"""
 	dstPrefix: String!
 	sport: Int!
 	dport: Int!
@@ -490,7 +499,13 @@ type ManagedRuleOutput {
 	interface can no longer be resolved from its ifindex (e.g. after detach).
 	"""
 	interface: String!
+	"""
+	CIDR, or "any" for a rule that applies to every IPv4 and IPv6 address.
+	"""
 	srcPrefix: String!
+	"""
+	CIDR, or "any" for a rule that applies to every IPv4 and IPv6 address.
+	"""
 	dstPrefix: String!
 	sport: Int!
 	dport: Int!
