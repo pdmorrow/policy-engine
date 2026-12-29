@@ -273,7 +273,7 @@ Three classes of writer populate it:
    the per-interface default action) so that the **O(ancestors²) trie walk runs
    at most once per flow**. This is the common case and the reason the cache
    exists in non-IPS builds. Only *cacheable* flows are seeded — a rule carrying
-   a `LOG`, `INSPECT`, or `TAIL_CALL` action clears the `cacheable` flag in
+   a `LOG`, `INSPECT`, or `TAIL_CALL` action clears `CACHE_POLICY` in
    `process_rule_actions` so those flows keep re-evaluating every packet
    (per-packet logging, IPS mirroring). SNI rules go through the tail-call path
    and are seeded there.
@@ -293,6 +293,9 @@ Three classes of writer populate it:
    `process_quic_sample` (UDP/QUIC) after the ClientHello is matched.
 3. **Suricata IPS** — the EVE consumer writes DROP verdicts; the `INSPECT`
    action seeds a short PASS so the flow isn't re-mirrored on every packet.
+   That PASS is only written once every rule has let the packet pass, and not
+   while an SNI rule still waits for the ClientHello or when a MAC rule is
+   involved: it takes the flow past all rules.
 
 On a hit the dataplane bumps the per-verdict `packets`/`bytes`, the global
 `verdict_pass`/`verdict_drop` and `policy_pass`/`policy_drops` counters, and —
