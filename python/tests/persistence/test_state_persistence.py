@@ -56,14 +56,12 @@ class TestStatePersistenceAfterReboot:
     Scenario:
     1. Attach ingress program to an interface
     2. Add a DROP rule for traffic from the client
-    3. Set default action to LOG (non-default, so we can verify it's restored)
-    4. Verify the rule blocks traffic
-    5. Reboot the server VM
-    6. Wait for policy-engine to start
-    7. Verify: interface is still attached
-    8. Verify: rule is still present
-    9. Verify: default action is still LOG
-    10. Verify: traffic is still blocked
+    3. Verify the rule blocks traffic
+    4. Reboot the server VM
+    5. Wait for policy-engine to start
+    6. Verify: interface is still attached
+    7. Verify: rule is still present
+    8. Verify: traffic is still blocked
     """
 
     def test_rules_survive_reboot(
@@ -75,6 +73,7 @@ class TestStatePersistenceAfterReboot:
         server_ip_v4,
         client_ip_v4,
         nmap_installed,
+        configure_node_interfaces,
     ):
         server = nodes["server"]
         client = nodes["client"]
@@ -91,7 +90,9 @@ class TestStatePersistenceAfterReboot:
 
         # Ensure clean state
         policy_client.flush_rules(direction="ingress")
-        policy_client.set_default_action(PolicyAction.PASS, direction="ingress")
+        policy_client.set_default_action(
+            PolicyAction.PASS, direction="ingress", interface=iface_name
+        )
         try:
             policy_client.detach_ingress(iface_name)
         except Exception:
@@ -103,6 +104,7 @@ class TestStatePersistenceAfterReboot:
             f"Failed to attach ingress: {attach_result.message}"
         )
         logger.info(f"Attached ingress to {iface_name}")
+        _assert_traffic_passes(client, server_ip_v4, "no rules")
 
         # Add DROP rule for client → server ICMP
         add_result = policy_client.add_rule(
@@ -161,8 +163,11 @@ class TestStatePersistenceAfterReboot:
         # ── Cleanup ────────────────────────────────────────────────────────────
 
         policy_client.flush_rules(direction="ingress")
-        policy_client.set_default_action(PolicyAction.PASS, direction="ingress")
+        policy_client.set_default_action(
+            PolicyAction.PASS, direction="ingress", interface=iface_name
+        )
         policy_client.detach_ingress(iface_name)
+        _assert_traffic_passes(client, server_ip_v4, "detached")
 
     def test_default_action_survives_reboot(
         self,
@@ -172,6 +177,8 @@ class TestStatePersistenceAfterReboot:
         client_interface,
         server_ip_v4,
         client_ip_v4,
+        nmap_installed,
+        configure_node_interfaces,
     ):
         """
         Verify that a non-default default action (DROP) is restored after reboot.
@@ -194,8 +201,13 @@ class TestStatePersistenceAfterReboot:
         attach_result = policy_client.attach_ingress(iface_name)
         assert attach_result.success, f"Failed to attach: {attach_result.message}"
 
+        _assert_traffic_passes(client, server_ip_v4, "default PASS")
+
         # Set default action to DROP (non-default — normally PASS)
-        policy_client.set_default_action(PolicyAction.DROP, direction="ingress")
+        result = policy_client.set_default_action(
+            PolicyAction.DROP, direction="ingress", interface=iface_name
+        )
+        assert result.success, result.message
 
         # Verify traffic is blocked before reboot
         _assert_traffic_dropped(client, server_ip_v4, "pre-reboot default DROP")
@@ -213,8 +225,11 @@ class TestStatePersistenceAfterReboot:
 
         # ── Cleanup ────────────────────────────────────────────────────────────
 
-        policy_client.set_default_action(PolicyAction.PASS, direction="ingress")
+        policy_client.set_default_action(
+            PolicyAction.PASS, direction="ingress", interface=iface_name
+        )
         policy_client.detach_ingress(iface_name)
+        _assert_traffic_passes(client, server_ip_v4, "detached")
 
     def test_state_file_exists_after_rule_add(
         self,
