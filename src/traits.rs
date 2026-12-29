@@ -147,6 +147,10 @@ pub trait BpfOperations: Send + Sync {
         direction: Direction,
     ) -> Result<()>;
 
+    /// End the handover from a previous run of the daemon: detach its programs
+    /// from interfaces that were not attached again, and release its maps.
+    fn finish_takeover(&mut self);
+
     /// Detach all BPF programs and remove all pinned maps and metadata.
     /// Called at shutdown when stop_behavior is ClearState.
     fn clear_bpf_state(&mut self);

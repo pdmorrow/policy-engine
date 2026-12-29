@@ -21,6 +21,9 @@ What happens to enforcement when the daemon stops depends on the configured stop
 - **Crash (`kill -9`):** the graceful shutdown path never runs, so programs always remain attached
   regardless of the configured mode.
 
+When the daemon starts and finds programs from a previous run still attached, they keep enforcing
+their rules until the new programs, already filled with the saved rules, replace them.
+
 ---
 
 ## Stop behavior modes
@@ -31,7 +34,7 @@ persisted in `state.json`:
 | Mode | On shutdown | Use case |
 |------|-------------|----------|
 | `clear-state` **(default)** | Detaches all XDP/TC programs and removes all pinned maps | Clean slate; next start always restores from `state.json` |
-| `preserve-state` | Leaves programs attached and maps in the kernel | Zero-gap enforcement across daemon restarts |
+| `preserve-state` | Leaves programs attached and maps in the kernel | Rules stay enforced across daemon restarts and upgrades |
 
 The mode is set via the local GraphQL mutation (on the engine directly) or pushed from the
 controller and can be changed at runtime without restarting:
@@ -61,14 +64,15 @@ invokes `BpfManager::cleanup_pinned_state()`:
 4. Removes runtime metadata files under `/var/run/policy_engine/`.
 
 `state.json` is **not** removed. On next start the daemon calls `restore_from_store()` to
-re-attach interfaces and re-apply rules from disk, exactly as it does after a reboot or a BPF
-version change.
+re-apply rules and re-attach interfaces from disk, exactly as it does on every other start.
 
 ### `preserve-state`
 
 No BPF teardown occurs on shutdown. Programs remain attached and maps remain in the kernel. Use
-this when you want zero enforcement gap across daemon restarts (e.g. a daemon upgrade with no BPF
-binary change).
+this when rules must stay enforced across daemon restarts and upgrades.
+
+Some features need the daemon itself and pause while it is not running: Suricata inspection, QUIC
+SNI matching, TTL and schedule changes, and event logging.
 
 ---
 
@@ -118,69 +122,33 @@ regardless of the configured mode.
 
 ## What happens on daemon restart
 
-On startup `BpfManager::new()` calls `check_version_and_cleanup_if_changed()` which:
+Every start works the same way, whether after a restart, an upgrade, a crash or a reboot:
 
-1. Computes a FNV-1a hash of the embedded XDP + TC skeleton ELF bytes.
-2. Reads the stored hash from `/var/run/policy_engine/.bpf_version`.
-3. Decides whether to reuse or rebuild:
+1. **Load.** The daemon removes the previous run's pins and loads its own programs with new, empty
+   maps. Programs that are still attached are not touched: they and their maps stay in the kernel
+   and keep enforcing the rules they have.
+2. **Fill.** `restore_from_store()` puts the default actions and rules from `state.json` into the
+   new maps.
+3. **Swap.** It then attaches the new programs. XDP programs are replaced in one step. For TC, the
+   new program is added and the old one removed, so there is always one in place.
+4. **Clean up.** `finish_takeover()` detaches old programs from interfaces that were not attached
+   again, as far as the metadata files name them, and releases the old maps.
 
-### Case 1 — same BPF binary, `preserve-state` (normal restart, no gap)
+With `preserve-state`, or after a crash, rules therefore stay enforced the whole time, also when an
+upgrade changes the BPF programs. With `clear-state`, and after a reboot, nothing is attached until
+step 3, so traffic is not filtered until then.
 
-Hash matches → `pins_were_reused() == true`.
+What does not carry over:
 
-- Existing pinned maps are reused as-is. The kernel already holds the correct rule state.
-- In-memory attachment metadata is restored by scanning `/var/run/policy_engine/xdp_mode_*` and
-  `tc_egress_*` files.
-- `restore_from_store()` is **not** called; disk state is not touched.
-- Enforcement continues without interruption; no rules need to be re-applied.
-
-### Case 2 — same BPF binary, `clear-state` (or post-crash after `clear-state` stop)
-
-After a clean `clear-state` stop, no pins exist on disk. The daemon loads fresh programs, pins
-them, and calls `restore_from_store()` to replay attachments and rules from `state.json`. There
-is a brief gap between process exit and when `restore_from_store()` completes on the next start.
-
-### Case 3 — different BPF binary (BPF struct layout / program change)
-
-Hash differs → `cleanup_pinned_state()` is called regardless of stop behavior setting, which:
-
-1. Detaches XDP programs from every interface listed in the metadata files.
-2. Destroys TC clsact qdiscs on every interface listed in the metadata files.
-3. Removes all pin files under `/sys/fs/bpf/policy_engine/`.
-4. Removes runtime metadata files under `/var/run/policy_engine/`.
-
-After cleanup the daemon loads the new BPF programs, pins fresh maps, and calls
-`restore_from_store()` to replay attachments and rules from `state.json`.
-
-There is a brief window between cleanup and restore completion where no programs are attached and
-no rules are enforced. This is unavoidable when the BPF ABI changes.
-
-### Case 4 — reboot
-
-The BPF filesystem (`/sys/fs/bpf/`) is a `tmpfs` mount. It is empty after a reboot. With no
-pins present `check_version_and_cleanup_if_changed()` returns `false` immediately (no cleanup
-needed). The daemon loads fresh programs, pins them, and calls `restore_from_store()` to
-re-attach interfaces and re-apply all rules from `state.json`.
-
----
-
-## Startup decision flowchart
-
-```
-daemon starts
-    │
-    ▼
-/sys/fs/bpf/policy_engine/ exists?
-    │ No  → load fresh BPF, pin, restore_from_store()
-    ▼ Yes
-hash(embedded ELF) == stored .bpf_version?
-    │ No  → cleanup_pinned_state()
-    │         (detach programs, remove pins, remove metadata)
-    │       load fresh BPF, pin, restore_from_store()
-    ▼ Yes
-reuse pinned maps + restore in-memory attachment metadata
-(no restore_from_store — kernel already has the rules)
-```
+- Counters (rule, interface and EtherType statistics) start from zero.
+- Cached flow verdicts and IPFIX flow records are dropped. Each flow is checked again against the
+  rules.
+- SNI rules need the start of a TLS connection. For a connection that is already open, or being
+  opened in the few milliseconds around the swap, the new programs can't tell the SNI, so the other
+  rules and the default action decide. A connection to a blocked name can slip through that way, and
+  an open connection that only an SNI rule allows is cut off.
+- uRPF and FIB forwarding settings are not in `state.json`. They have to be set again after any
+  restart.
 
 ---
 
@@ -221,7 +189,7 @@ display it.
 |------|----------|:---:|
 | `/sys/fs/bpf/policy_engine/` | Pinned programs, maps, link objects | No (tmpfs) |
 | `/sys/fs/bpf/policy_engine/groups_v{4,6}_{in,eg}/` | Inner destination LPM tries | No (tmpfs) |
-| `/var/run/policy_engine/` | Attachment metadata, `.bpf_version` | No (tmpfs) |
+| `/var/run/policy_engine/` | Attachment metadata | No (tmpfs) |
 | `/var/run/policy_engine/xdp_mode_<ifname>` | XDP mode for interface | No |
 | `/var/run/policy_engine/tc_egress_<ifname>` | TC attachment record | No |
 | `/var/lib/policy-engine/state.json` | Persisted rule + attachment state (incl. stop behavior) | **Yes** |
@@ -230,14 +198,14 @@ display it.
 
 ## Scenario reference
 
-| Scenario | Stop behavior | Programs after event | Maps after event | Rules enforced? | Restore needed? |
-|---|---|---|---|:---:|:---:|
-| Daemon running | — | Attached | In kernel | Yes | — |
-| `systemctl stop` | `clear-state` | **Detached** | **Removed** | No | Yes (on next start) |
-| `systemctl stop` | `preserve-state` | Still attached | Still in kernel | **Yes** | No |
-| `kill -9` crash | either | Still attached | Still in kernel | **Yes** | No |
-| Restart, same BPF, `preserve-state` | preserve-state | Reattached (metadata restored) | Reused from pins | Yes | No |
-| Restart, same BPF, `clear-state` | clear-state | Fresh attach | Fresh (restored from disk) | Yes (after restore) | Yes |
-| Restart, new BPF | either | Detached then reattached fresh | Fresh (restored from disk) | Yes (after restore) | Yes |
-| System reboot | either | Detached (tmpfs cleared) | Gone (tmpfs cleared) | No (until started) | Yes |
-| `detach` command | — | Explicitly detached | Still pinned | No | N/A |
+"Enforced" means between the event and the end of the next start.
+
+| Scenario | Stop behavior | Old programs | Rules enforced meanwhile? |
+|---|---|---|:---:|
+| `systemctl stop`, then start | `clear-state` | Detached | No |
+| `systemctl restart` or upgrade | `clear-state` | Detached | No |
+| `systemctl stop`, then start | `preserve-state` | Attached until replaced | **Yes** |
+| `systemctl restart` or upgrade | `preserve-state` | Attached until replaced | **Yes** |
+| `kill -9` or crash | either | Attached until replaced | **Yes** |
+| System reboot | either | Gone | No |
+| `detach` command | — | Explicitly detached | No |

@@ -203,14 +203,9 @@ pub fn resolve_server_config(
 
 /// Initialize the BPF manager and build the [`PolicyService`].
 ///
-/// `BpfManager::new()` auto-detects whether the compiled BPF ELF has changed and
-/// clears stale pins when needed; if pins are intact from a previous run it also
-/// re-attaches the loaded skeletons so map reads (stats, rules) work immediately.
-///
-/// Persisted on-disk state is restored only when the kernel maps are *fresh*
-/// (reboot, BPF version change, or first start). When pins were reused — a daemon
-/// restart with the same BPF binary — the kernel already holds the correct state,
-/// so no restore is performed.
+/// The BPF programs and maps are always loaded fresh and filled from the saved
+/// state.  Programs that a previous run left attached keep enforcing its rules
+/// until the restore replaces them (see [`PolicyService::restore_from_store`]).
 fn init_policy_service(
     rule_event_tx: broadcast::Sender<rule_events::RuleLifecycleEvent>,
     timer_tx: mpsc::Sender<QueueCmd>,
@@ -218,7 +213,6 @@ fn init_policy_service(
     let manager = BpfManager::new().map_err(|e| std::io::Error::other(e.to_string()))?;
     let xdp_already_loaded = manager.xdp_loaded();
     let tc_already_loaded = manager.tc_loaded();
-    let maps_are_fresh = !manager.pins_were_reused();
 
     let state_store = FileStateStore::new(crate::paths::STATE_FILE_PATH);
 
@@ -231,10 +225,8 @@ fn init_policy_service(
     .with_rule_event_sender(rule_event_tx)
     .with_timer_sender(timer_tx);
 
-    if maps_are_fresh {
-        if let Err(e) = service.restore_from_store() {
-            log::warn!("Failed to restore state from store: {:#}", e);
-        }
+    if let Err(e) = service.restore_from_store() {
+        log::warn!("Failed to restore state from store: {:#}", e);
     }
 
     Ok(service)

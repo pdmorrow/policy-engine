@@ -319,43 +319,39 @@ impl PolicyService {
         self.state_store.as_ref()
     }
 
-    /// Restore attachments, default actions, and rules from the state store.
+    /// Restore default actions, rules, and attachments from the state store.
     ///
-    /// Called at startup when BPF maps are fresh (after a reboot or BPF version
-    /// change).  Not called when maps were reused from pinned state (daemon restart
-    /// without reboot) — in that case the kernel already has the correct state.
+    /// Called once at startup, when this run's BPF maps are empty.  Attaching
+    /// comes last: a previous run's programs may still be attached (stop
+    /// behavior `preserve-state`, or a crash), and attaching replaces them in
+    /// one step, so the new programs must already have their full policy.
     ///
     /// Errors from individual restore operations are logged as warnings and
     /// skipped rather than aborting the whole restore, so a stale entry for a
     /// removed interface does not block loading of valid rules.
     pub fn restore_from_store(&mut self) -> Result<()> {
-        // 1. Restore attachments first — this loads BPF programs and sets
-        //    has_attachments, both of which are required before rules can be added.
+        let result = self.restore_saved_state();
+        // Also after an error: programs on interfaces that are no longer
+        // managed must not stay attached.
+        self.bpf_ops.finish_takeover();
+        result
+    }
+
+    fn restore_saved_state(&mut self) -> Result<()> {
         let attachments = self
             .state_store
             .load_attachments()
             .context("restore: failed to load attachments")?;
-        for attachment in attachments {
-            let result = match attachment.direction {
-                Direction::Ingress => {
-                    let mode = attachment.mode.unwrap_or(XdpMode::Generic);
-                    self.attach_ingress(&attachment.interface, mode)
-                }
-                Direction::Egress => self.attach_tc(&attachment.interface),
-            };
-            if let Err(e) = result {
-                warn!(
-                    "restore: failed to re-attach {} on {}: {:#} — skipping",
-                    attachment.direction, attachment.interface, e
-                );
-            }
-        }
-
-        // 2. Restore per-interface default actions (requires programs to be loaded).
         let default_actions = self
             .state_store
             .load_default_actions()
             .context("restore: failed to load default actions")?;
+        let rules = self
+            .state_store
+            .load_rules()
+            .context("restore: failed to load rules")?;
+
+        // 1. Per-interface default actions.
         for entry in default_actions {
             let ifindex = match crate::server::graphql::resolve_ifindex(&entry.interface) {
                 Ok(i) => i,
@@ -377,23 +373,36 @@ impl PolicyService {
             }
         }
 
-        // 3. Restore rules (requires programs loaded and at least one attachment).
-        let rules = self
-            .state_store
-            .load_rules()
-            .context("restore: failed to load rules")?;
+        // 2. Rules.
         let rule_count = rules.len();
         let mut restored = 0usize;
         for persisted in rules {
             // Ensure the ID is set so add_rule_inner reuses it.
             let mut params = persisted.params;
             params.id = Some(persisted.id);
-            match self.add_rule(params) {
+            match self.add_rule_unattached(params) {
                 Ok(_) => restored += 1,
                 Err(e) => warn!(
                     "restore: failed to restore rule {}: {:#} — skipping",
                     persisted.id, e
                 ),
+            }
+        }
+
+        // 3. Attachments: from here on the restored policy is enforced.
+        for attachment in attachments {
+            let result = match attachment.direction {
+                Direction::Ingress => {
+                    let mode = attachment.mode.unwrap_or(XdpMode::Generic);
+                    self.attach_ingress(&attachment.interface, mode)
+                }
+                Direction::Egress => self.attach_tc(&attachment.interface),
+            };
+            if let Err(e) = result {
+                warn!(
+                    "restore: failed to re-attach {} on {}: {:#} — skipping",
+                    attachment.direction, attachment.interface, e
+                );
             }
         }
         info!(
@@ -951,6 +960,13 @@ impl PolicyService {
 
     /// Add a policy rule
     pub fn add_rule(&mut self, params: AddRuleParams) -> Result<OperationResult> {
+        self.check_attachments(params.direction)?;
+        self.add_rule_unattached(params)
+    }
+
+    /// [`Self::add_rule`] without requiring an attached program, for restoring
+    /// rules before the programs are attached.
+    fn add_rule_unattached(&mut self, params: AddRuleParams) -> Result<OperationResult> {
         // Validate lifecycle params up-front.
         if params.expires_after_secs.is_some() && params.schedule.is_some() {
             return Err(anyhow!(
@@ -958,7 +974,6 @@ impl PolicyService {
             ));
         }
 
-        self.check_attachments(params.direction)?;
         self.ensure_direction_loaded(params.direction)?;
 
         let direction = params.direction;
@@ -1061,7 +1076,8 @@ impl PolicyService {
     }
 
     /// Delete a rule from the BPF maps by ID (helper used by the scheduler and
-    /// public `delete_rule`).  Does NOT touch the registry.
+    /// public `delete_rule`).  Does NOT touch the registry or the saved copy: a
+    /// scheduled rule outside its window must still exist after a restart.
     fn delete_rule_by_id(&mut self, rule_id: u64, direction: Direction) -> Result<()> {
         // Search IPv4 rules
         let v4_rules = self.bpf_ops.list_policy_rules_v4(direction)?;
@@ -1074,9 +1090,6 @@ impl PolicyService {
                 }
                 if let Err(e) = self.bpf_ops.clear_rule_stats(rule_id, direction) {
                     warn!("Failed to clear rule {} stats on delete: {:#}", rule_id, e);
-                }
-                if let Err(e) = self.state_store.delete_rule(rule_id) {
-                    warn!("state_store: failed to remove rule {}: {:#}", rule_id, e);
                 }
                 return Ok(());
             }
@@ -1092,9 +1105,6 @@ impl PolicyService {
                 }
                 if let Err(e) = self.bpf_ops.clear_rule_stats(rule_id, direction) {
                     warn!("Failed to clear rule {} stats on delete: {:#}", rule_id, e);
-                }
-                if let Err(e) = self.state_store.delete_rule(rule_id) {
-                    warn!("state_store: failed to remove rule {}: {:#}", rule_id, e);
                 }
                 return Ok(());
             }
@@ -1148,6 +1158,9 @@ impl PolicyService {
                             );
                         }
                         self.invalidate_flow_verdicts(direction);
+                    }
+                    if let Err(e) = self.state_store.delete_rule(rule_id) {
+                        warn!("state_store: failed to remove rule {}: {:#}", rule_id, e);
                     }
                     self.emit_rule_event(
                         "expired",
@@ -3024,6 +3037,71 @@ mod tests {
             assert!(op_result.success);
             assert!(op_result.message.contains("eth0"));
             assert!(op_result.message.contains("native"));
+        }
+
+        /// A previous run's programs may still be attached and enforcing at
+        /// startup.  Attaching replaces them, so it must come after the rules
+        /// and default actions are in the new maps, or traffic would pass
+        /// unfiltered in between.
+        #[test]
+        fn restore_attaches_only_after_the_policy_is_in_the_maps() {
+            use crate::server::state_store::{InMemoryStateStore, StateStore};
+
+            let mut seq = mockall::Sequence::new();
+            let mut mock = create_mock_with_loaded_programs();
+            mock.expect_list_policy_rules_v4().returning(|_| Ok(vec![]));
+            mock.expect_list_policy_rules_v6().returning(|_| Ok(vec![]));
+            mock.expect_get_attached_interfaces().returning(Vec::new);
+            mock.expect_set_default_action()
+                .times(1)
+                .in_sequence(&mut seq)
+                .returning(|_, _, _| Ok(()));
+            mock.expect_add_policy_rule_v4()
+                .times(1)
+                .in_sequence(&mut seq)
+                .returning(|_, _, _, _| Ok(()));
+            mock.expect_attach_ingress()
+                .times(1)
+                .in_sequence(&mut seq)
+                .returning(|_, _| Ok(()));
+            mock.expect_finish_takeover()
+                .times(1)
+                .in_sequence(&mut seq)
+                .return_const(());
+
+            let store = InMemoryStateStore::new();
+            store
+                .save_attachment("lo", Direction::Ingress, Some(XdpMode::Generic))
+                .unwrap();
+            store
+                .save_default_action("lo", Direction::Ingress, PolicyAction::Drop)
+                .unwrap();
+            store
+                .save_rule(
+                    7,
+                    &AddRuleParams {
+                        direction: Direction::Ingress,
+                        ifindex: 1,
+                        id: Some(7),
+                        src: Some("10.0.0.0/8".to_string()),
+                        dst: None,
+                        sport: 0,
+                        dport: 443,
+                        protocol: "tcp".to_string(),
+                        actions: vec![(PolicyAction::Drop, 0, ActionParams::None)],
+                        sni: None,
+                        quic_version: 0,
+                        src_mac: None,
+                        dst_mac: None,
+                        expires_after_secs: None,
+                        schedule: None,
+                    },
+                )
+                .unwrap();
+
+            let mut service =
+                PolicyService::new_with_state(Box::new(mock), Box::new(store), false, false);
+            service.restore_from_store().unwrap();
         }
 
         #[test]

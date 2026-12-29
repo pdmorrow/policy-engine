@@ -7,8 +7,7 @@ Verifies that policy-engine rules, interface attachments, and default actions
 survive a full VM reboot.  After reboot the BPF maps are empty; the daemon
 must restore state from /var/lib/policy-engine/state.json on startup.
 
-Note: daemon-restart persistence (without reboot) is already covered by the
-pinned BPF map mechanism and does not require testing here.
+Daemon restarts without a reboot are covered by test_daemon_restart.py.
 """
 
 import logging
