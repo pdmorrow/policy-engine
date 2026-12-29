@@ -529,11 +529,11 @@ class TestEventRetention:
     Manual verification checklist #6 (docs/event-pipeline-todo.md):
 
         Set tenant retention_s to a small value, wait one sweep, confirm
-        event_retention_pruned_total increments and old rows are gone.
+        event_retention_pruned_total increments and old events are gone.
 
     The retention sweep interval is hardcoded at 60 s in
     event_pipeline/retention.rs, so this test takes ~90 s to allow for at
-    most one full sweep cycle plus the post-DELETE chunk loop. There is no
+    most one full sweep cycle. There is no
     GraphQL/REST mutation for tenant.retention_s yet, so we poke the
     `tenants` table directly via sqlite3 over SSH and restore the original
     value in `finally` so subsequent tests in the package aren't affected.
@@ -573,9 +573,16 @@ class TestEventRetention:
                 assert ping["received"] > 0, ping
                 _wait_for_events(controller_client, node1_id, since_iso, min_count=3)
 
-                rows_before = int(
-                    _sqlite_scalar(controller, "SELECT count(*) FROM events;")
-                )
+                # Events are buffered in the controller's memory, not in its
+                # database, so count them through the API.
+                def count_events() -> int:
+                    return len(
+                        controller_client.events(
+                            node_id=node1_id, since_iso=since_iso, limit=200
+                        )
+                    )
+
+                rows_before = count_events()
                 pruned_before = _read_retention_pruned_metric(controller)
                 assert rows_before > 0, "no events present to prune"
                 logger.info(
@@ -586,7 +593,7 @@ class TestEventRetention:
                 # Shrink retention so everything older than 1 s is eligible.
                 _set_tenant_retention(controller, "default", 1)
 
-                # Sweep runs every 60 s; allow one full cycle + chunk loop slack.
+                # Sweep runs every 60 s; allow one full cycle plus slack.
                 wait_secs = _RETENTION_SWEEP_SECS + 30
                 logger.info(f"Waiting up to {wait_secs}s for retention sweep")
                 deadline = time.monotonic() + wait_secs
@@ -594,9 +601,7 @@ class TestEventRetention:
                 rows_after = rows_before
                 while time.monotonic() < deadline:
                     pruned_after = _read_retention_pruned_metric(controller)
-                    rows_after = int(
-                        _sqlite_scalar(controller, "SELECT count(*) FROM events;")
-                    )
+                    rows_after = count_events()
                     if pruned_after > pruned_before and rows_after < rows_before:
                         break
                     time.sleep(3)
@@ -607,8 +612,8 @@ class TestEventRetention:
                     f"the retention task is not running or not picking up the new retention_s"
                 )
                 assert rows_after < rows_before, (
-                    f"events table did not shrink ({rows_before} → {rows_after}); "
-                    f"the DELETE never landed even though the counter moved"
+                    f"events did not shrink ({rows_before} → {rows_after}) "
+                    f"even though the counter moved"
                 )
                 logger.info(
                     f"Retention sweep verified: rows {rows_before}→{rows_after}, "
