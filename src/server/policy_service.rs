@@ -311,6 +311,19 @@ impl RuleKeys {
         }
     }
 
+    /// Whether both are the keys of the same map entry.
+    fn same_entry(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::V4(s1, d1), Self::V4(s2, d2)) => {
+                s1.as_bytes() == s2.as_bytes() && d1.as_bytes() == d2.as_bytes()
+            }
+            (Self::V6(s1, d1), Self::V6(s2, d2)) => {
+                s1.as_bytes() == s2.as_bytes() && d1.as_bytes() == d2.as_bytes()
+            }
+            _ => false,
+        }
+    }
+
     fn family(&self) -> &'static str {
         match self {
             Self::V4(..) => "IPv4",
@@ -1105,7 +1118,16 @@ impl PolicyService {
             _ => None,
         };
 
+        let replaced = params
+            .id
+            .and_then(|id| self.rule_registry.get(id))
+            .filter(|m| m.direction == direction)
+            .cloned();
+
         let rule_id = self.add_rule_inner(params.clone(), origin, expires_at)?;
+        if let Some(old) = replaced {
+            self.drop_replaced_rule(&old, &params);
+        }
         // Keep the id add_rule_inner assigned: the scheduler re-adds these
         // params on each window open, and must install under the same id that
         // the registry (and deactivation) knows the rule by.
@@ -1181,6 +1203,32 @@ impl PolicyService {
         }
 
         Ok(rule_id)
+    }
+
+    /// Drop what is left of the timed or scheduled rule `old` now that `new` has
+    /// been added under its ID: its timer, which would remove the new rule too,
+    /// and its map entries, which would stay without it.
+    fn drop_replaced_rule(&mut self, old: &ManagedRule, new: &AddRuleParams) {
+        self.rule_registry.remove(old.rule_id);
+        self.send_timer_remove(old.rule_id);
+        if old.state != RuleState::Active {
+            return;
+        }
+        let keys = |params: &AddRuleParams| -> Vec<RuleKeys> {
+            let matches = parse_rule_match(params).unwrap_or_default();
+            let keys = matches.iter().map(|m| RuleKeys::new(params.ifindex, m));
+            keys.filter_map(Result::ok).collect()
+        };
+        let new_keys = keys(new);
+        for old_keys in keys(&old.params) {
+            // Under the same keys, the new rule has overwritten the old one.
+            if new_keys.iter().any(|k| k.same_entry(&old_keys)) {
+                continue;
+            }
+            if let Err(e) = self.remove_rule_copy(&old_keys, old.rule_id, old.direction) {
+                warn!("Failed to remove replaced rule {}: {:#}", old.rule_id, e);
+            }
+        }
     }
 
     /// Build a [`RuleLifecycleKind`] from the optional TTL / schedule fields of
@@ -5978,6 +6026,116 @@ mod tests {
             saved.sort_by_key(|r| r.id);
             let ends: Vec<_> = saved.iter().map(|r| (r.id, r.expires_at)).collect();
             assert_eq!(ends, vec![(1, Some(end)), (3, None), (4, None)]);
+        }
+
+        // ── adding a timed rule again under its ID ───────────────────────────
+
+        /// Add `old`, then `new` under the same ID.  Returns the service, the time
+        /// its timer is set to in the end, and the source addresses of the map
+        /// entries that were removed.
+        fn replace_rule(
+            old: AddRuleParams,
+            new: AddRuleParams,
+        ) -> (PolicyService, Option<std::time::Duration>, Vec<[u8; 4]>) {
+            // Monday 08:00, an hour before the window opens
+            let now = Utc.with_ymd_and_hms(2024, 1, 8, 8, 0, 0).unwrap();
+            let removed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = removed.clone();
+            let mut mock = mock_for_add();
+            mock.expect_delete_policy_rule_v4()
+                .returning(move |src, _, _, _| {
+                    log.lock().unwrap().push(src.addr);
+                    Ok(())
+                });
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut service = PolicyService::new(Box::new(mock))
+                .with_clock(Box::new(MockClock { now }))
+                .with_timer_sender(tx);
+            let start = tokio::time::Instant::now();
+            for params in [old, new] {
+                let id = Some(1);
+                service.add_rule(AddRuleParams { id, ..params }).unwrap();
+            }
+            let mut timer = None;
+            while let Ok(cmd) = rx.try_recv() {
+                timer = match cmd {
+                    QueueCmd::Insert { at, .. } => Some(at - start),
+                    QueueCmd::Remove { .. } => None,
+                };
+            }
+            let removed = removed.lock().unwrap().clone();
+            (service, timer, removed)
+        }
+
+        fn rule_from(src: &str, expires_after_secs: Option<u32>) -> AddRuleParams {
+            AddRuleParams {
+                src: Some(src.to_string()),
+                expires_after_secs,
+                ..pass_rule_params()
+            }
+        }
+
+        #[test]
+        fn test_ttl_rule_made_permanent() {
+            let (mut service, timer, removed) = replace_rule(
+                rule_from("192.0.2.1/32", Some(60)),
+                rule_from("192.0.2.1/32", None),
+            );
+            assert!(timer.is_none());
+            assert!(service.list_managed_rules().is_empty());
+            // The entry is the new rule's now
+            assert!(removed.is_empty());
+            // Even if the timer has fired already
+            assert!(service.handle_timer_expiry(1).is_none());
+            assert_eq!(saved_end(&service), vec![None]);
+        }
+
+        /// The old rule must not stay without a timer.
+        #[test]
+        fn test_ttl_rule_replaced_by_one_for_another_address() {
+            let (service, timer, removed) = replace_rule(
+                rule_from("192.0.2.1/32", Some(60)),
+                rule_from("192.0.2.2/32", None),
+            );
+            assert!(timer.is_none());
+            assert!(service.list_managed_rules().is_empty());
+            assert_eq!(removed, vec![[192, 0, 2, 1]]);
+
+            let (service, timer, removed) = replace_rule(
+                rule_from("192.0.2.1/32", Some(60)),
+                rule_from("192.0.2.2/32", Some(600)),
+            );
+            assert_about(timer, 600);
+            assert_eq!(service.list_managed_rules().len(), 1);
+            assert_eq!(removed, vec![[192, 0, 2, 1]]);
+        }
+
+        #[test]
+        fn test_inactive_scheduled_rule_made_permanent() {
+            let mut scheduled = rule_from("192.0.2.1/32", None);
+            scheduled.schedule = Some(mon_9_to_17());
+            let (service, timer, removed) =
+                replace_rule(scheduled, rule_from("192.0.2.2/32", None));
+            assert!(timer.is_none());
+            assert!(service.list_managed_rules().is_empty());
+            // It wasn't installed
+            assert!(removed.is_empty());
+        }
+
+        /// A rule in the other direction is another rule.
+        #[test]
+        fn test_ttl_rule_keeps_its_timer_if_another_direction_uses_its_id() {
+            let mut egress = rule_from("192.0.2.2/32", None);
+            egress.direction = Direction::Egress;
+            let mut service = PolicyService::new(Box::new(mock_for_add()));
+            let id = Some(1);
+            let ttl = rule_from("192.0.2.1/32", Some(60));
+            service.add_rule(AddRuleParams { id, ..ttl }).unwrap();
+            let egress = AddRuleParams { id, ..egress };
+            service
+                .add_rule_unattached(egress, RuleOrigin::New, None)
+                .unwrap();
+            assert_eq!(service.list_managed_rules().len(), 1);
         }
 
         // ── add_rule with TTL ────────────────────────────────────────────────

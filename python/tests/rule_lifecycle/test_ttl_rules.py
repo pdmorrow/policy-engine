@@ -283,6 +283,38 @@ class TestTTLRuleExpiry:
         time.sleep(10)
         assert rule_ids() == ({9021, 9022}, {9021})
 
+    def test_ttl_rule_replaced_by_permanent_one(
+        self, graphql_client: GraphQLPolicyClient, attached_ingress, clean_ingress_rules
+    ) -> None:
+        """
+        A TTL rule added again under its ID without a TTL stays.  If its address
+        differs, nothing is left of the old rule.
+        """
+        for rule_id, src, seconds in [
+            (9040, "198.51.100.40/32", 5),
+            (9040, "198.51.100.40/32", None),
+            (9041, "198.51.100.41/32", 5),
+            (9041, "198.51.100.42/32", None),
+        ]:
+            opts = _drop_rule(
+                src=src,
+                interface=attached_ingress,
+                rule_id=rule_id,
+                expires_after_secs=seconds,
+            )
+            result = graphql_client.add_rule(opts, direction="ingress")
+            assert result.success, result.message
+
+        def rules() -> list:
+            installed = graphql_client.list_rules(direction="ingress")
+            return sorted((r.rule_id, r.src_prefix.split("/")[0]) for r in installed)
+
+        expected = [(9040, "198.51.100.40"), (9041, "198.51.100.42")]
+        assert rules() == expected
+        assert not graphql_client.managed_rules(direction="ingress")
+        time.sleep(10)
+        assert rules() == expected
+
     def test_ttl_of_years_does_not_stop_other_timers(
         self, graphql_client: GraphQLPolicyClient, attached_ingress, clean_ingress_rules
     ) -> None:
