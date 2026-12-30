@@ -400,6 +400,9 @@ enum RulesCmd {
     Delete {
         /// Rule ID to delete.
         rule_id: String,
+        /// The rule's node. Only needed if several nodes have a rule with this ID.
+        #[arg(long)]
+        node_id: Option<String>,
     },
 }
 
@@ -722,8 +725,8 @@ fn handle_rules(client: &ControllerClient, cmd: RulesCmd, json: bool) -> Result<
             }
         }
 
-        RulesCmd::Delete { rule_id } => {
-            let result = client.delete_rule(&rule_id)?;
+        RulesCmd::Delete { rule_id, node_id } => {
+            let result = client.delete_rule(&rule_id, node_id.as_deref())?;
             print_result(&result, json);
         }
     }

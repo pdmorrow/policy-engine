@@ -466,7 +466,12 @@ type MutationRoot {
 	"""
 	Delete a rule by ID.
 	"""
-	deleteRule(ruleId: ID!): OperationResult!
+	deleteRule(		ruleId: ID!,
+		"""
+		The rule's node. Only needed if several nodes have a rule with this ID.
+		"""
+		nodeId: ID
+	): OperationResult!
 	"""
 	Flush every rule on a single (node, interface, direction).
 	`direction` must be "ingress" or "egress" (case-insensitive).

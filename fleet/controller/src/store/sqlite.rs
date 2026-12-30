@@ -443,9 +443,8 @@ impl ControllerStore for SqliteControllerStore {
                  actions_json, created_at, created_by,
                  expires_after_secs, schedule_json)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
+            ON CONFLICT(node_id, id) DO UPDATE SET
                 tenant_id          = excluded.tenant_id,
-                node_id            = excluded.node_id,
                 interface_name     = excluded.interface_name,
                 direction          = excluded.direction,
                 src_cidr           = excluded.src_cidr,
@@ -487,8 +486,9 @@ impl ControllerStore for SqliteControllerStore {
         Ok(())
     }
 
-    async fn delete_rule(&self, rule_id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM rules WHERE id = ?")
+    async fn delete_rule(&self, node_id: &str, rule_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM rules WHERE node_id = ? AND id = ?")
+            .bind(node_id)
             .bind(rule_id)
             .execute(&self.pool)
             .await
@@ -496,21 +496,21 @@ impl ControllerStore for SqliteControllerStore {
         Ok(())
     }
 
-    async fn get_rule(&self, rule_id: &str) -> Result<Option<Rule>> {
-        let row = sqlx::query(
+    async fn find_rules(&self, rule_id: &str) -> Result<Vec<Rule>> {
+        let rows = sqlx::query(
             "SELECT id, tenant_id, node_id, interface_name, direction, \
              src_cidr, dst_cidr, src_port, dst_port, protocol, \
              sni_pattern, quic_version, src_mac, dst_mac, \
              actions_json, created_at, created_by, \
              expires_after_secs, schedule_json \
-             FROM rules WHERE id = ?",
+             FROM rules WHERE id = ? ORDER BY node_id",
         )
         .bind(rule_id)
-        .fetch_optional(&self.pool)
+        .fetch_all(&self.pool)
         .await
-        .context("Failed to query rule")?;
+        .context("Failed to query rules by ID")?;
 
-        row.map(row_to_rule).transpose()
+        rows.into_iter().map(row_to_rule).collect()
     }
 
     async fn list_rules_for_node(&self, node_id: &str) -> Result<Vec<Rule>> {
@@ -614,7 +614,8 @@ impl ControllerStore for SqliteControllerStore {
 
         for id in existing.keys() {
             if !new_ids.contains(id.as_str()) {
-                sqlx::query("DELETE FROM rules WHERE id = ?")
+                sqlx::query("DELETE FROM rules WHERE node_id = ? AND id = ?")
+                    .bind(node_id)
                     .bind(id)
                     .execute(&mut *tx)
                     .await
@@ -642,9 +643,8 @@ impl ControllerStore for SqliteControllerStore {
                      actions_json, created_at, created_by,
                      expires_after_secs, schedule_json)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
+                ON CONFLICT(node_id, id) DO UPDATE SET
                     tenant_id = excluded.tenant_id,
-                    node_id = excluded.node_id,
                     interface_name = excluded.interface_name,
                     direction = excluded.direction,
                     src_cidr = excluded.src_cidr,
@@ -1848,6 +1848,7 @@ fn row_to_node_interface(row: sqlx::sqlite::SqliteRow) -> Result<NodeInterface> 
 mod tests {
     use super::*;
     use chrono::Utc;
+    use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions};
 
     async fn temp_store() -> (SqliteControllerStore, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
@@ -2252,5 +2253,80 @@ mod tests {
         assert_eq!(rules[0].dst_port, Some(443));
         // Provenance (created_by) is preserved on conflict — first writer wins.
         assert_eq!(rules[0].created_by.as_deref(), Some("operator:admin"));
+    }
+
+    /// Two nodes with a rule of the same ID each keep their own.
+    #[tokio::test]
+    async fn nodes_can_use_the_same_rule_id() {
+        let (store, _dir) = temp_store().await;
+        for node in ["n1", "n2"] {
+            store.upsert_node(&sample_node(node)).await.unwrap();
+        }
+        let mut r1 = sample_rule("100", "n1");
+        r1.dst_cidr = Some("192.0.2.1/32".to_string());
+        let mut r2 = sample_rule("100", "n2");
+        r2.dst_cidr = Some("192.0.2.2/32".to_string());
+
+        let dsts = |rules: Vec<Rule>| -> Vec<(String, Option<String>)> {
+            rules.into_iter().map(|r| (r.node_id, r.dst_cidr)).collect()
+        };
+        let both = vec![
+            ("n1".to_string(), r1.dst_cidr.clone()),
+            ("n2".to_string(), r2.dst_cidr.clone()),
+        ];
+
+        // Both ways a rule gets into the table
+        store.create_rule(&r1).await.unwrap();
+        store.create_rule(&r2).await.unwrap();
+        assert_eq!(dsts(store.find_rules("100").await.unwrap()), both);
+        for rule in [&r1, &r2] {
+            store
+                .replace_rules_for_node(&rule.node_id, std::slice::from_ref(rule))
+                .await
+                .unwrap();
+        }
+        assert_eq!(dsts(store.find_rules("100").await.unwrap()), both);
+
+        // And both ways it is removed
+        store.replace_rules_for_node("n1", &[]).await.unwrap();
+        assert_eq!(dsts(store.find_rules("100").await.unwrap()), both[1..]);
+        store.create_rule(&r1).await.unwrap();
+        store.delete_rule("n2", "100").await.unwrap();
+        assert_eq!(dsts(store.find_rules("100").await.unwrap()), both[..1]);
+    }
+
+    #[tokio::test]
+    async fn migration_to_rules_per_node_keeps_the_rules() {
+        let options = SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(true);
+        let mut db = options.connect().await.unwrap();
+        for sql in [
+            include_str!("../../migrations/0001_initial.sql"),
+            "INSERT INTO nodes (id, public_key_der, status) VALUES ('n1', x'01', 'active');
+             INSERT INTO rules VALUES ('7', 'acme', 'n1', 'eth0', 'egress', '10.0.0.0/8',
+                 '1.1.1.1/32', 1, 2, 'tcp', 'a.example', 'v1', 'sm', 'dm', '[1]', 3, 'me', 4, '{}');",
+            include_str!("../../migrations/0003_rules_per_node.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+        }
+        let row = sqlx::query("SELECT * FROM rules")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        let rule = row_to_rule(row).unwrap();
+        assert_eq!((rule.id.as_str(), rule.tenant_id.as_str()), ("7", "acme"));
+        assert_eq!(rule.src_cidr.as_deref(), Some("10.0.0.0/8"));
+        assert_eq!(rule.dst_cidr.as_deref(), Some("1.1.1.1/32"));
+        assert_eq!((rule.src_port, rule.dst_port), (Some(1), Some(2)));
+        assert_eq!(rule.sni_pattern.as_deref(), Some("a.example"));
+        assert_eq!(rule.quic_version.as_deref(), Some("v1"));
+        assert_eq!(rule.src_mac.as_deref(), Some("sm"));
+        assert_eq!(rule.dst_mac.as_deref(), Some("dm"));
+        assert_eq!(rule.actions_json, "[1]");
+        assert_eq!(rule.created_at.timestamp(), 3);
+        assert_eq!(rule.created_by.as_deref(), Some("me"));
+        assert_eq!(rule.expires_after_secs, Some(4));
+        assert_eq!(rule.schedule_json.as_deref(), Some("{}"));
     }
 }

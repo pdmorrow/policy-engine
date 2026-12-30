@@ -28,7 +28,8 @@ struct InMemoryState {
     nodes: HashMap<String, NodeRecord>,
     /// Maps enrollment_id → node_id
     enrollment_index: HashMap<String, String>,
-    rules: HashMap<String, Rule>,
+    /// Keyed by (node, rule ID)
+    rules: HashMap<(String, String), Rule>,
     revoked_serials: Vec<Vec<u8>>,
     /// Maps node_id → cert PEM
     node_certs: HashMap<String, String>,
@@ -52,6 +53,10 @@ impl InMemoryControllerStore {
     pub fn new() -> Self {
         Self::default()
     }
+}
+
+fn rule_key(rule: &Rule) -> (String, String) {
+    (rule.node_id.clone(), rule.id.clone())
 }
 
 #[async_trait]
@@ -303,17 +308,26 @@ impl ControllerStore for InMemoryControllerStore {
             .lock()
             .unwrap()
             .rules
-            .insert(rule.id.clone(), rule.clone());
+            .insert(rule_key(rule), rule.clone());
         Ok(())
     }
 
-    async fn delete_rule(&self, rule_id: &str) -> Result<()> {
-        self.inner.lock().unwrap().rules.remove(rule_id);
+    async fn delete_rule(&self, node_id: &str, rule_id: &str) -> Result<()> {
+        let key = (node_id.to_string(), rule_id.to_string());
+        self.inner.lock().unwrap().rules.remove(&key);
         Ok(())
     }
 
-    async fn get_rule(&self, rule_id: &str) -> Result<Option<Rule>> {
-        Ok(self.inner.lock().unwrap().rules.get(rule_id).cloned())
+    async fn find_rules(&self, rule_id: &str) -> Result<Vec<Rule>> {
+        let state = self.inner.lock().unwrap();
+        let mut rules: Vec<Rule> = state
+            .rules
+            .values()
+            .filter(|r| r.id == rule_id)
+            .cloned()
+            .collect();
+        rules.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        Ok(rules)
     }
 
     async fn list_rules_for_node(&self, node_id: &str) -> Result<Vec<Rule>> {
@@ -375,28 +389,28 @@ impl ControllerStore for InMemoryControllerStore {
         let new_ids: std::collections::HashSet<&str> =
             new_rules.iter().map(|r| r.id.as_str()).collect();
 
-        let to_delete: Vec<String> = state
+        let to_delete: Vec<(String, String)> = state
             .rules
             .values()
             .filter(|r| r.node_id == node_id && !new_ids.contains(r.id.as_str()))
-            .map(|r| r.id.clone())
+            .map(rule_key)
             .collect();
-        for id in &to_delete {
-            state.rules.remove(id);
+        for key in &to_delete {
+            state.rules.remove(key);
         }
         summary.deleted = to_delete.len();
 
         for rule in new_rules {
-            match state.rules.get(&rule.id) {
+            match state.rules.get(&rule_key(rule)) {
                 Some(existing) if rule_content_equal(existing, rule) => {
                     summary.unchanged += 1;
                 }
                 Some(_) => {
-                    state.rules.insert(rule.id.clone(), rule.clone());
+                    state.rules.insert(rule_key(rule), rule.clone());
                     summary.updated += 1;
                 }
                 None => {
-                    state.rules.insert(rule.id.clone(), rule.clone());
+                    state.rules.insert(rule_key(rule), rule.clone());
                     summary.added += 1;
                 }
             }
@@ -1166,7 +1180,7 @@ mod tests {
         let rule = sample_rule("r1", "n1", "eth0", "ingress");
         store.create_rule(&rule).await.unwrap();
 
-        let got = store.get_rule("r1").await.unwrap().unwrap();
+        let got = store.find_rules("r1").await.unwrap().remove(0);
         assert_eq!(got.node_id, "n1");
         assert_eq!(got.interface_name, "eth0");
 
@@ -1185,8 +1199,8 @@ mod tests {
             .unwrap();
         assert!(empty.is_empty());
 
-        store.delete_rule("r1").await.unwrap();
-        assert!(store.get_rule("r1").await.unwrap().is_none());
+        store.delete_rule("n1", "r1").await.unwrap();
+        assert!(store.find_rules("r1").await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1494,7 +1508,7 @@ mod tests {
         assert_eq!(n2[0].id, "r9");
 
         // The updated r1 actually has the new port.
-        let r1 = store.get_rule("r1").await.unwrap().unwrap();
+        let r1 = store.find_rules("r1").await.unwrap().remove(0);
         assert_eq!(r1.dst_port, Some(8080));
     }
 

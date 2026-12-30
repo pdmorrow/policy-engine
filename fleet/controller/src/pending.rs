@@ -320,7 +320,7 @@ impl PendingOp {
     pub async fn commit(&self, store: &Arc<dyn ControllerStore>) -> Result<()> {
         match self {
             PendingOp::CreateRule(rule) => store.create_rule(rule).await,
-            PendingOp::DeleteRule { rule_id, .. } => store.delete_rule(rule_id).await,
+            PendingOp::DeleteRule { node_id, rule_id } => store.delete_rule(node_id, rule_id).await,
             PendingOp::Attach {
                 node_id,
                 interface_name,
@@ -447,9 +447,11 @@ impl PendingOp {
                 };
                 store.update_node_stop_behavior(node_id, b).await
             }
-            PendingOp::FlushRules { rule_ids, .. } => {
+            PendingOp::FlushRules {
+                node_id, rule_ids, ..
+            } => {
                 for rid in rule_ids {
-                    store.delete_rule(rid).await?;
+                    store.delete_rule(node_id, rid).await?;
                 }
                 Ok(())
             }
@@ -1063,7 +1065,7 @@ mod tests {
         let store: Arc<dyn ControllerStore> = Arc::new(InMemoryControllerStore::new());
         let op = PendingOp::CreateRule(sample_rule("n1", "r1"));
         op.commit(&store).await.unwrap();
-        assert!(store.get_rule("r1").await.unwrap().is_some());
+        assert!(store.find_rules("r1").await.unwrap().len() == 1);
     }
 
     #[tokio::test]
@@ -1075,6 +1077,6 @@ mod tests {
             rule_id: "r1".to_string(),
         };
         op.commit(&store).await.unwrap();
-        assert!(store.get_rule("r1").await.unwrap().is_none());
+        assert!(store.find_rules("r1").await.unwrap().is_empty());
     }
 }

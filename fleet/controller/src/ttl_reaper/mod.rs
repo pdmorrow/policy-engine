@@ -66,7 +66,7 @@ pub async fn tick(store: &Arc<dyn ControllerStore>, bus: &Arc<RuleLifecycleBus>)
         let ts_ms = now.timestamp_millis() as u64;
 
         for rule in &expired {
-            match store.delete_rule(&rule.id).await {
+            match store.delete_rule(&node.id, &rule.id).await {
                 Ok(()) => {
                     log::info!(
                         "TTL reaper: removed expired rule {} on node {} (iface={} dir={})",
@@ -205,7 +205,7 @@ mod tests {
         tick(&(Arc::clone(&store) as Arc<dyn ControllerStore>), &bus).await;
 
         assert!(
-            store.get_rule("100").await.unwrap().is_none(),
+            store.find_rules("100").await.unwrap().is_empty(),
             "Expired rule must be removed from DB"
         );
         let ev = rx.try_recv().expect("Lifecycle event must be emitted");
@@ -227,7 +227,7 @@ mod tests {
         tick(&(Arc::clone(&store) as Arc<dyn ControllerStore>), &bus).await;
 
         assert!(
-            store.get_rule("200").await.unwrap().is_some(),
+            store.find_rules("200").await.unwrap().len() == 1,
             "Non-expired rule must remain"
         );
     }

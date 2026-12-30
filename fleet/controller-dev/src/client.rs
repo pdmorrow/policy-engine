@@ -375,19 +375,21 @@ impl ControllerClient {
         Ok(r.create_rules_multi_node)
     }
 
-    /// Delete a rule by ID.
-    pub fn delete_rule(&self, rule_id: &str) -> Result<OperationResult> {
+    /// Delete a rule by ID.  `node_id` is only needed if several nodes have a
+    /// rule with this ID.
+    pub fn delete_rule(&self, rule_id: &str, node_id: Option<&str>) -> Result<OperationResult> {
         #[derive(Deserialize)]
         struct Response {
             #[serde(rename = "deleteRule")]
             delete_rule: OperationResult,
         }
         let q = r#"
-            mutation DeleteRule($ruleId: ID!) {
-                deleteRule(ruleId: $ruleId) { success message }
+            mutation DeleteRule($ruleId: ID!, $nodeId: ID) {
+                deleteRule(ruleId: $ruleId, nodeId: $nodeId) { success message }
             }
         "#;
-        let r: Response = self.execute(q, Some(json!({ "ruleId": rule_id })))?;
+        let variables = json!({ "ruleId": rule_id, "nodeId": node_id });
+        let r: Response = self.execute(q, Some(variables))?;
         Ok(r.delete_rule)
     }
 

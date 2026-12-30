@@ -1119,9 +1119,9 @@ mod tests {
         assert_eq!(outcome.default_actions_updated, 0);
 
         // r1's created_at preserved; r2 gets `now` + agent-local-change marker.
-        let r1_db = store.get_rule("100").await.unwrap().unwrap();
+        let r1_db = store.find_rules("100").await.unwrap().remove(0);
         assert_eq!(r1_db.created_at, original_created);
-        let r2_db = store.get_rule("200").await.unwrap().unwrap();
+        let r2_db = store.find_rules("200").await.unwrap().remove(0);
         assert_eq!(r2_db.created_at, now);
         assert_eq!(r2_db.created_by.as_deref(), Some("agent:local-change"));
     }
@@ -1204,8 +1204,8 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.skipped_rules, 1);
         assert_eq!(outcome.rules.added, 1);
-        assert!(store.get_rule("100").await.unwrap().is_some());
-        assert!(store.get_rule("999").await.unwrap().is_none());
+        assert!(store.find_rules("100").await.unwrap().len() == 1);
+        assert!(store.find_rules("999").await.unwrap().is_empty());
     }
 
     #[tokio::test]
