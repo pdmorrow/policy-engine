@@ -57,7 +57,7 @@ CREATE INDEX IF NOT EXISTS idx_nodes_tenant ON nodes(tenant_id);
 
 -- Per-node, per-interface, per-direction rules.
 CREATE TABLE IF NOT EXISTS rules (
-    id              TEXT PRIMARY KEY, -- This is a u64, unique per tenant.
+    id              TEXT NOT NULL, -- This is a u64, unique per node.
     tenant_id       TEXT NOT NULL DEFAULT 'default',
     node_id         TEXT NOT NULL REFERENCES nodes(id),
     interface_name  TEXT NOT NULL,
@@ -79,10 +79,12 @@ CREATE TABLE IF NOT EXISTS rules (
     -- Rule TTL: drop the rule after this many seconds have elapsed since created_at
     expires_after_secs INTEGER,
     -- JSON weekly schedule (when NULL the rule is always active)
-    schedule_json      TEXT
+    schedule_json      TEXT,
+    PRIMARY KEY (node_id, id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_rules_node ON rules(node_id);
+-- The primary key covers lookups by node.
+CREATE INDEX IF NOT EXISTS idx_rules_id ON rules(id);
 CREATE INDEX IF NOT EXISTS idx_rules_node_iface ON rules(node_id, interface_name, direction);
 CREATE INDEX IF NOT EXISTS idx_rules_tenant ON rules(tenant_id);
 
