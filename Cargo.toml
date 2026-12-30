@@ -29,7 +29,7 @@ nix = { version = "0.27", features = ["net", "ioctl"] }
 plain = "0.2"
 ipnetwork = "0.20"
 prettytable-rs = "0.10"
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.9"
 ctrlc = "3.4"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
