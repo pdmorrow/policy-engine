@@ -19,7 +19,7 @@ use crate::server::audit_logger::{AuditBackend, AuditEntry, NoopAuditLogger};
 use crate::server::cpu_affinity::{self, DefaultNicSysIo, NicAffinityStore};
 use crate::server::policy_service::{
     any_address_rule_ids, rule_addresses, AddRuleParams, DeleteRuleParams, PolicyService,
-    ANY_ADDRESS,
+    RuleOrigin, ANY_ADDRESS,
 };
 use crate::server::rule_registry::{RuleLifecycleKind, RuleState};
 #[cfg(feature = "suricata")]
@@ -1150,9 +1150,11 @@ impl MutationRoot {
 
         let params = input_to_add_params(&input)?;
 
-        let op = service
-            .add_rule(params)
-            .map_err(|e| async_graphql::Error::new(format!("{:#}", e)))?;
+        let op = match rule_origin(&input) {
+            RuleOrigin::Replace => service.replace_rule(params),
+            _ => service.add_rule(params),
+        }
+        .map_err(|e| async_graphql::Error::new(format!("{:#}", e)))?;
 
         state.audit_logger.log_event(
             "add_rule",
@@ -1185,19 +1187,18 @@ impl MutationRoot {
 
         for (index, input) in rules.iter().enumerate() {
             match input_to_add_params(input) {
-                Ok(p) => params_list.push((index, p)),
+                Ok(p) => params_list.push((p, rule_origin(input))),
                 Err(e) => early_errors.push((index, e.message)),
             }
         }
 
         // Call the batch method for all successfully parsed params
-        let batch_params: Vec<AddRuleParams> = params_list.iter().map(|(_, p)| p.clone()).collect();
         // Use direction from first rule (all rules in a batch target the same direction)
-        let direction: Direction = batch_params
+        let direction: Direction = params_list
             .first()
-            .map(|p| p.direction)
+            .map(|(p, _)| p.direction)
             .unwrap_or(Direction::Ingress);
-        let batch_results = service.add_rules_batch(batch_params, direction);
+        let batch_results = service.add_rules_batch(params_list, direction);
 
         // Merge results: early parse errors + batch results
         let mut results: Vec<BatchRuleResult> = Vec::with_capacity(total as usize);
@@ -2266,6 +2267,14 @@ fn parse_mac(s: &str) -> Result<[u8; 6]> {
     Ok(mac)
 }
 
+fn rule_origin(input: &AddRuleInput) -> RuleOrigin {
+    if input.replace {
+        RuleOrigin::Replace
+    } else {
+        RuleOrigin::New
+    }
+}
+
 fn input_to_add_params(input: &AddRuleInput) -> Result<AddRuleParams> {
     let ifindex = get_ifindex(&input.interface)?;
     // Convert param from milliseconds (UI) to typed ActionParams
@@ -2898,6 +2907,7 @@ mod tests {
                 param: 0,
             }],
             id: None,
+            replace: false,
             sni: None,
             quic_version: None,
             src_mac: None,
@@ -2957,6 +2967,7 @@ mod tests {
                 param: 5000, // 5000ms
             }],
             id: None,
+            replace: false,
             sni: None,
             quic_version: None,
             src_mac: None,
@@ -2989,6 +3000,7 @@ mod tests {
                 param: 0, // no rate limit
             }],
             id: None,
+            replace: false,
             sni: None,
             quic_version: None,
             src_mac: None,

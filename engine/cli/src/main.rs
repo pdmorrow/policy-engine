@@ -259,10 +259,6 @@ enum RuleCommands {
         #[arg(long = "action")]
         actions: Vec<String>,
 
-        /// Rule ID (auto-generated if not specified)
-        #[arg(long)]
-        id: Option<u64>,
-
         /// TLS SNI pattern to match (e.g., "example.com" or "*.example.com")
         #[arg(long)]
         sni: Option<String>,
@@ -754,7 +750,6 @@ fn handle_rule(client: &PolicyClient, cmd: RuleCommands, json_output: bool) -> R
             dport,
             proto,
             actions,
-            id,
             sni,
             quic_version,
             src_mac,
@@ -860,7 +855,8 @@ fn handle_rule(client: &PolicyClient, cmd: RuleCommands, json_output: bool) -> R
                 dport,
                 protocol: proto.clone(),
                 actions: parsed_actions,
-                id,
+                id: None,
+                replace: false,
                 sni,
                 quic_version: quic_version.clone(),
                 src_mac,
@@ -2410,6 +2406,7 @@ mod tests {
                 param: 0,
             }],
             id: None,
+            replace: false,
             sni: None,
             quic_version: None,
             src_mac: None,

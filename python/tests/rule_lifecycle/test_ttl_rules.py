@@ -287,32 +287,40 @@ class TestTTLRuleExpiry:
         self, graphql_client: GraphQLPolicyClient, attached_ingress, clean_ingress_rules
     ) -> None:
         """
-        A TTL rule added again under its ID without a TTL stays.  If its address
-        differs, nothing is left of the old rule.
+        A TTL rule can only be added again under its ID with `replace`.  Without a
+        TTL it then stays, and if its address differs, nothing is left of the old
+        rule.
         """
-        for rule_id, src, seconds in [
-            (9040, "198.51.100.40/32", 5),
-            (9040, "198.51.100.40/32", None),
-            (9041, "198.51.100.41/32", 5),
-            (9041, "198.51.100.42/32", None),
-        ]:
+
+        def add(rule_id: int, src: str, seconds=None, replace=False):
             opts = _drop_rule(
                 src=src,
                 interface=attached_ingress,
                 rule_id=rule_id,
                 expires_after_secs=seconds,
             )
-            result = graphql_client.add_rule(opts, direction="ingress")
-            assert result.success, result.message
+            opts.replace = replace
+            return graphql_client.add_rule(opts, direction="ingress")
 
         def rules() -> list:
             installed = graphql_client.list_rules(direction="ingress")
             return sorted((r.rule_id, r.src_prefix.split("/")[0]) for r in installed)
 
+        for rule_id, new_src in [(9040, "198.51.100.40"), (9041, "198.51.100.42")]:
+            old_src = f"198.51.100.{rule_id - 9000}"
+            result = add(rule_id, f"{old_src}/32", 8)
+            assert result.success, result.message
+            result = add(rule_id, f"{new_src}/32")
+            assert not result.success
+            assert "already in use" in result.message
+            assert (rule_id, old_src) in rules()
+            result = add(rule_id, f"{new_src}/32", replace=True)
+            assert result.success, result.message
+
         expected = [(9040, "198.51.100.40"), (9041, "198.51.100.42")]
         assert rules() == expected
         assert not graphql_client.managed_rules(direction="ingress")
-        time.sleep(10)
+        time.sleep(12)
         assert rules() == expected
 
     def test_ttl_of_years_does_not_stop_other_timers(

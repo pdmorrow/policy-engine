@@ -273,11 +273,34 @@ struct CandidateMatch<'a> {
     dst_mac: Option<[u8; 6]>,
 }
 
+/// The largest generated rule ID.  Rule IDs are 64 bits wide, but are sent to
+/// browsers as JSON numbers, which JavaScript rounds above this.
+const MAX_GENERATED_RULE_ID: u64 = (1 << 53) - 1;
+
+/// A random rule ID.  Rules of different nodes are shown side by side, and nodes
+/// can't ask each other which IDs are free, so IDs are picked from a range large
+/// enough that two nodes never pick the same one in practice.
+fn random_rule_id() -> Result<u64> {
+    loop {
+        let mut bytes = [0u8; 8];
+        getrandom::getrandom(&mut bytes)
+            .map_err(|e| anyhow!("Failed to generate a rule ID: {}", e))?;
+        // 0 means "no rule" to the data plane.
+        match u64::from_ne_bytes(bytes) & MAX_GENERATED_RULE_ID {
+            0 => continue,
+            id => return Ok(id),
+        }
+    }
+}
+
 /// Where a rule being installed comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RuleOrigin {
-    /// A request.  All or nothing: any problem rejects the rule.
+pub enum RuleOrigin {
+    /// A request.  All or nothing: any problem rejects the rule, as does an ID
+    /// that is already in use.
     New,
+    /// Like `New`, but a rule with the same ID is replaced.
+    Replace,
     /// The saved state, or a schedule window that opened.  The rule has been
     /// accepted before, so as much of it as possible is installed.  In
     /// particular, a rule for any address saved by a version that installed it
@@ -1065,10 +1088,17 @@ impl PolicyService {
         Ok(())
     }
 
-    /// Add a policy rule
+    /// Add a policy rule.  Fails if its ID is already in use.
     pub fn add_rule(&mut self, params: AddRuleParams) -> Result<OperationResult> {
         self.check_attachments(params.direction)?;
         self.add_rule_unattached(params, RuleOrigin::New, None)
+    }
+
+    /// Add a policy rule in place of the one with the same ID, if there is one.
+    /// If adding it fails, the old rule stays.
+    pub fn replace_rule(&mut self, params: AddRuleParams) -> Result<OperationResult> {
+        self.check_attachments(params.direction)?;
+        self.add_rule_unattached(params, RuleOrigin::Replace, None)
     }
 
     /// [`Self::add_rule`] without requiring an attached program, for restoring
@@ -1118,15 +1148,23 @@ impl PolicyService {
             _ => None,
         };
 
-        let replaced = params
-            .id
-            .and_then(|id| self.rule_registry.get(id))
-            .filter(|m| m.direction == direction)
-            .cloned();
+        let same_id = match params.id {
+            Some(id) if origin != RuleOrigin::Saved => {
+                self.rule_direction(id)?.map(|direction| (id, direction))
+            }
+            _ => None,
+        };
+        let replaced = match same_id {
+            Some((id, _)) if origin == RuleOrigin::New => {
+                return Err(anyhow!("Rule ID {} is already in use on this node", id));
+            }
+            Some((id, direction)) => Some((direction, self.installed_entries(id, direction)?)),
+            None => None,
+        };
 
         let rule_id = self.add_rule_inner(params.clone(), origin, expires_at)?;
-        if let Some(old) = replaced {
-            self.drop_replaced_rule(&old, &params);
+        if let Some((old_direction, old)) = replaced {
+            self.drop_replaced_rule(rule_id, old_direction, &old, &params);
         }
         // Keep the id add_rule_inner assigned: the scheduler re-adds these
         // params on each window open, and must install under the same id that
@@ -1205,29 +1243,72 @@ impl PolicyService {
         Ok(rule_id)
     }
 
-    /// Drop what is left of the timed or scheduled rule `old` now that `new` has
-    /// been added under its ID: its timer, which would remove the new rule too,
-    /// and its map entries, which would stay without it.
-    fn drop_replaced_rule(&mut self, old: &ManagedRule, new: &AddRuleParams) {
-        self.rule_registry.remove(old.rule_id);
-        self.send_timer_remove(old.rule_id);
-        if old.state != RuleState::Active {
+    /// The direction of the rule with this ID, or `None` if the ID is free.
+    ///
+    /// All rules are saved, including those that are not in the maps: scheduled
+    /// rules outside their window, and rules that could not be restored.
+    fn rule_direction(&self, rule_id: u64) -> Result<Option<Direction>> {
+        match self.rule_registry.get(rule_id) {
+            Some(managed) => Ok(Some(managed.direction)),
+            None => self.state_store.rule_direction(rule_id),
+        }
+    }
+
+    /// The entries of a rule in the BPF maps, both copies of a rule for any
+    /// address included.
+    fn installed_entries(&self, rule_id: u64, direction: Direction) -> Result<LpmRuleLists> {
+        let mut v4 = self.bpf_ops.list_policy_rules_v4(direction)?;
+        let mut v6 = self.bpf_ops.list_policy_rules_v6(direction)?;
+        v4.retain(|(_, _, rule)| rule.rule_id == rule_id);
+        v6.retain(|(_, _, rule)| rule.rule_id == rule_id);
+        Ok((v4, v6))
+    }
+
+    /// Drop what is left of a rule now that `new` has been added under its ID:
+    /// its timer, which would remove the new rule too, and its map entries `old`,
+    /// which would stay without it.
+    fn drop_replaced_rule(
+        &mut self,
+        rule_id: u64,
+        direction: Direction,
+        old: &LpmRuleLists,
+        new: &AddRuleParams,
+    ) {
+        if self.rule_registry.remove(rule_id).is_some() {
+            self.send_timer_remove(rule_id);
+        }
+        if direction != new.direction {
+            if let Err(e) = self.delete_rule_copies(rule_id, old, direction) {
+                warn!("Failed to remove replaced rule {}: {:#}", rule_id, e);
+            }
+            self.invalidate_flow_verdicts(direction);
             return;
         }
-        let keys = |params: &AddRuleParams| -> Vec<RuleKeys> {
-            let matches = parse_rule_match(params).unwrap_or_default();
-            let keys = matches.iter().map(|m| RuleKeys::new(params.ifindex, m));
-            keys.filter_map(Result::ok).collect()
-        };
-        let new_keys = keys(new);
-        for old_keys in keys(&old.params) {
+
+        let new_keys: Vec<RuleKeys> = parse_rule_match(new)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|m| RuleKeys::new(new.ifindex, m).ok())
+            .collect();
+        let old_v4 = old.0.iter().map(|(s, d, r)| (RuleKeys::V4(*s, *d), r));
+        let old_v6 = old.1.iter().map(|(s, d, r)| (RuleKeys::V6(*s, *d), r));
+        let (mut had_sni, mut had_mac) = (false, false);
+        for (keys, rule) in old_v4.chain(old_v6) {
+            had_sni |= rule.sni_match_type != SNI_MATCH_NONE;
+            had_mac |= rule.mac_match_flags != 0;
             // Under the same keys, the new rule has overwritten the old one.
-            if new_keys.iter().any(|k| k.same_entry(&old_keys)) {
+            if new_keys.iter().any(|k| k.same_entry(&keys)) {
                 continue;
             }
-            if let Err(e) = self.remove_rule_copy(&old_keys, old.rule_id, old.direction) {
-                warn!("Failed to remove replaced rule {}: {:#}", old.rule_id, e);
+            if let Err(e) = self.remove_rule_copy(&keys, rule_id, direction) {
+                warn!("Failed to remove replaced rule {}: {:#}", rule_id, e);
             }
+        }
+        if had_sni && new.sni.is_none() {
+            let _ = self.bpf_ops.delete_sni_rule(rule_id, direction);
+        }
+        if had_mac && new.src_mac.is_none() && new.dst_mac.is_none() {
+            let _ = self.bpf_ops.delete_mac_rule(rule_id, direction);
         }
     }
 
@@ -1259,11 +1340,8 @@ impl PolicyService {
     /// registry or the saved copy: a scheduled rule outside its window must
     /// still exist after a restart.
     fn delete_rule_by_id(&mut self, rule_id: u64, direction: Direction) -> Result<bool> {
-        let mut v4 = self.bpf_ops.list_policy_rules_v4(direction)?;
-        let mut v6 = self.bpf_ops.list_policy_rules_v6(direction)?;
-        v4.retain(|(_, _, rule)| rule.rule_id == rule_id);
-        v6.retain(|(_, _, rule)| rule.rule_id == rule_id);
-        self.delete_rule_copies(rule_id, &(v4, v6), direction)
+        let entries = self.installed_entries(rule_id, direction)?;
+        self.delete_rule_copies(rule_id, &entries, direction)
     }
 
     /// Remove a rule given its entries in the BPF maps, see
@@ -1442,17 +1520,18 @@ impl PolicyService {
 
     /// Add multiple policy rules in a batch, checking attachments and programs once.
     ///
-    /// All rules in a batch must share the same direction.
+    /// All rules in a batch must share the same direction.  Each comes with its
+    /// origin, [`RuleOrigin::New`] or [`RuleOrigin::Replace`].
     pub fn add_rules_batch(
         &mut self,
-        rules: Vec<AddRuleParams>,
+        rules: Vec<(AddRuleParams, RuleOrigin)>,
         direction: Direction,
     ) -> Vec<RuleBatchResult> {
         let mut results = Vec::with_capacity(rules.len());
 
         // Check attachments once for the entire batch
         if let Err(e) = self.check_attachments(direction) {
-            for (i, params) in rules.iter().enumerate() {
+            for (i, (params, _)) in rules.iter().enumerate() {
                 results.push(RuleBatchResult {
                     index: i,
                     rule_id: params.id,
@@ -1465,7 +1544,7 @@ impl PolicyService {
 
         // Ensure the direction-appropriate skeleton is loaded once for the entire batch
         if let Err(e) = self.ensure_direction_loaded(direction) {
-            for (i, params) in rules.iter().enumerate() {
+            for (i, (params, _)) in rules.iter().enumerate() {
                 results.push(RuleBatchResult {
                     index: i,
                     rule_id: params.id,
@@ -1476,8 +1555,8 @@ impl PolicyService {
             return results;
         }
 
-        for (i, params) in rules.into_iter().enumerate() {
-            match self.add_rule_with_lifecycle(params, RuleOrigin::New, None) {
+        for (i, (params, origin)) in rules.into_iter().enumerate() {
+            match self.add_rule_with_lifecycle(params, origin, None) {
                 Ok(rule_id) => {
                     results.push(RuleBatchResult {
                         index: i,
@@ -1532,14 +1611,18 @@ impl PolicyService {
             ));
         }
 
-        // Generate rule ID if not provided
-        let rule_id = params.id.unwrap_or_else(|| {
-            use std::time::{SystemTime, UNIX_EPOCH};
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(1)
-        });
+        let rule_id = match params.id {
+            Some(0) if origin != RuleOrigin::Saved => {
+                return Err(anyhow!("Rule ID 0 is reserved"));
+            }
+            Some(id) => id,
+            None => loop {
+                let id = random_rule_id()?;
+                if self.rule_direction(id)?.is_none() {
+                    break id;
+                }
+            },
+        };
 
         // One entry per address family the rule applies to.
         let matches = parse_rule_match(&params)?;
@@ -1615,7 +1698,7 @@ impl PolicyService {
         );
 
         // Saved rules passed this check when they were added.
-        if origin == RuleOrigin::New {
+        if origin != RuleOrigin::Saved {
             // Scheduled rules outside their window are not in the maps, so the
             // installed-rule check below can't see them; compare against their
             // registered params instead, or the pair would clash on activation.
@@ -1645,14 +1728,14 @@ impl PolicyService {
                 Ok(()) => done.push(*keys),
                 Err(e) => {
                     failure = Some((keys.family(), e));
-                    if origin == RuleOrigin::New {
+                    if origin != RuleOrigin::Saved {
                         break;
                     }
                 }
             }
         }
         if let Some((family, e)) = failure {
-            if origin == RuleOrigin::New || done.is_empty() {
+            if origin != RuleOrigin::Saved || done.is_empty() {
                 // Adding a rule again under its ID must not remove it.
                 let was_installed = installed.0.iter().any(|(_, _, r)| r.rule_id == rule_id)
                     || installed.1.iter().any(|(_, _, r)| r.rule_id == rule_id);
@@ -1957,8 +2040,8 @@ impl PolicyService {
         self.ensure_direction_loaded(direction)?;
 
         let installed = self.delete_rule_by_id(rule_id, direction)?;
-        // A scheduled rule outside its window is registered but not installed.
-        if !installed && self.rule_registry.get(rule_id).is_none() {
+        // Not every rule is installed, see `rule_direction`.
+        if !installed && self.rule_direction(rule_id)? != Some(direction) {
             return Err(anyhow!("Rule {} not found", rule_id));
         }
         self.forget_rule(rule_id);
@@ -5987,12 +6070,13 @@ mod tests {
                 schedule,
                 ..pass_rule_params()
             };
+            let new = |rule| (rule, RuleOrigin::New);
             let results = service.add_rules_batch(
                 vec![
-                    rule(1, Some(60), None),
-                    rule(2, Some(60), Some(mon_9_to_17())),
-                    rule(3, None, Some(mon_9_to_17())),
-                    rule(4, None, None),
+                    new(rule(1, Some(60), None)),
+                    new(rule(2, Some(60), Some(mon_9_to_17()))),
+                    new(rule(3, None, Some(mon_9_to_17()))),
+                    new(rule(4, None, None)),
                 ],
                 Direction::Ingress,
             );
@@ -6028,34 +6112,102 @@ mod tests {
             assert_eq!(ends, vec![(1, Some(end)), (3, None), (4, None)]);
         }
 
-        // ── adding a timed rule again under its ID ───────────────────────────
+        // ── rule IDs ─────────────────────────────────────────────────────────
 
-        /// Add `old`, then `new` under the same ID.  Returns the service, the time
-        /// its timer is set to in the end, and the source addresses of the map
-        /// entries that were removed.
+        type MapEntry = (Direction, SrcLpmKeyV4, LpmKeyV4, L4Rule);
+
+        /// The IPv4 rule map, kept by the mock, and the sidecar entries removed.
+        #[derive(Default)]
+        struct Maps {
+            rules: Vec<MapEntry>,
+            full: bool,
+            sni_deleted: usize,
+            mac_deleted: usize,
+        }
+
+        impl Maps {
+            fn sources(&self) -> Vec<(Direction, [u8; 4])> {
+                self.rules.iter().map(|(d, s, _, _)| (*d, s.addr)).collect()
+            }
+        }
+
+        type SharedMaps = std::sync::Arc<std::sync::Mutex<Maps>>;
+
+        /// A service with programs attached in both directions, at Monday 08:00,
+        /// an hour before the window of `mon_9_to_17` opens.
+        fn service_with_maps() -> (
+            PolicyService,
+            SharedMaps,
+            tokio::sync::mpsc::UnboundedReceiver<QueueCmd>,
+        ) {
+            let now = Utc.with_ymd_and_hms(2024, 1, 8, 8, 0, 0).unwrap();
+            let maps = SharedMaps::default();
+            let mut mock = create_mock_with_loaded_programs();
+            mock.expect_get_attached_interfaces().returning(|| {
+                vec![
+                    iface_attachment("eth0", 2, "native", "ingress"),
+                    iface_attachment("eth0", 2, "tc", "egress"),
+                ]
+            });
+            let m = maps.clone();
+            mock.expect_list_policy_rules_v4().returning(move |dir| {
+                let m = m.lock().unwrap();
+                let rules = m.rules.iter().filter(|(d, ..)| *d == dir);
+                Ok(rules.map(|(_, s, d, r)| (*s, *d, *r)).collect())
+            });
+            mock.expect_list_policy_rules_v6().returning(|_| Ok(vec![]));
+            let m = maps.clone();
+            mock.expect_add_policy_rule_v4()
+                .returning(move |src, dst, rule, dir| {
+                    let mut m = m.lock().unwrap();
+                    if m.full {
+                        anyhow::bail!("map full");
+                    }
+                    m.rules.retain(|(d, s, _, r)| {
+                        !(*d == dir && s.as_bytes() == src.as_bytes() && r.rule_id == rule.rule_id)
+                    });
+                    m.rules.push((dir, *src, *dst, *rule));
+                    Ok(())
+                });
+            let m = maps.clone();
+            mock.expect_delete_policy_rule_v4()
+                .returning(move |src, _, id, dir| {
+                    m.lock().unwrap().rules.retain(|(d, s, _, r)| {
+                        !(*d == dir && s.as_bytes() == src.as_bytes() && r.rule_id == id)
+                    });
+                    Ok(())
+                });
+            mock.expect_clear_rule_stats().returning(|_, _| Ok(()));
+            mock.expect_add_sni_rule().returning(|_, _, _| Ok(()));
+            mock.expect_add_mac_rule().returning(|_, _, _| Ok(()));
+            let m = maps.clone();
+            mock.expect_delete_sni_rule().returning(move |_, _| {
+                m.lock().unwrap().sni_deleted += 1;
+                Ok(())
+            });
+            let m = maps.clone();
+            mock.expect_delete_mac_rule().returning(move |_, _| {
+                m.lock().unwrap().mac_deleted += 1;
+                Ok(())
+            });
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let service = PolicyService::new(Box::new(mock))
+                .with_clock(Box::new(MockClock { now }))
+                .with_timer_sender(tx);
+            (service, maps, rx)
+        }
+
+        /// Add `old`, then `new` in its place, under the same ID.  Returns the
+        /// service, the time its timer is set to in the end, and the rule map.
         fn replace_rule(
             old: AddRuleParams,
             new: AddRuleParams,
-        ) -> (PolicyService, Option<std::time::Duration>, Vec<[u8; 4]>) {
-            // Monday 08:00, an hour before the window opens
-            let now = Utc.with_ymd_and_hms(2024, 1, 8, 8, 0, 0).unwrap();
-            let removed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let log = removed.clone();
-            let mut mock = mock_for_add();
-            mock.expect_delete_policy_rule_v4()
-                .returning(move |src, _, _, _| {
-                    log.lock().unwrap().push(src.addr);
-                    Ok(())
-                });
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let mut service = PolicyService::new(Box::new(mock))
-                .with_clock(Box::new(MockClock { now }))
-                .with_timer_sender(tx);
+        ) -> (PolicyService, Option<std::time::Duration>, SharedMaps) {
+            let (mut service, maps, mut rx) = service_with_maps();
             let start = tokio::time::Instant::now();
-            for params in [old, new] {
-                let id = Some(1);
-                service.add_rule(AddRuleParams { id, ..params }).unwrap();
-            }
+            let id = Some(1);
+            service.add_rule(AddRuleParams { id, ..old }).unwrap();
+            service.replace_rule(AddRuleParams { id, ..new }).unwrap();
             let mut timer = None;
             while let Ok(cmd) = rx.try_recv() {
                 timer = match cmd {
@@ -6063,9 +6215,15 @@ mod tests {
                     QueueCmd::Remove { .. } => None,
                 };
             }
-            let removed = removed.lock().unwrap().clone();
-            (service, timer, removed)
+            (service, timer, maps)
         }
+
+        fn sources(maps: &SharedMaps) -> Vec<(Direction, [u8; 4])> {
+            maps.lock().unwrap().sources()
+        }
+
+        const IN: Direction = Direction::Ingress;
+        const OUT: Direction = Direction::Egress;
 
         fn rule_from(src: &str, expires_after_secs: Option<u32>) -> AddRuleParams {
             AddRuleParams {
@@ -6075,67 +6233,219 @@ mod tests {
             }
         }
 
+        fn egress(rule: AddRuleParams) -> AddRuleParams {
+            AddRuleParams {
+                direction: Direction::Egress,
+                ..rule
+            }
+        }
+
+        fn scheduled(rule: AddRuleParams) -> AddRuleParams {
+            AddRuleParams {
+                schedule: Some(mon_9_to_17()),
+                ..rule
+            }
+        }
+
+        #[test]
+        fn generated_ids_fit_a_javascript_number() {
+            let ids: HashSet<u64> = (0..1000).map(|_| random_rule_id().unwrap()).collect();
+            assert_eq!(ids.len(), 1000);
+            assert!(ids.iter().all(|id| (1..1 << 53).contains(id)));
+            // Spread over the whole range, unlike timestamps
+            assert!(ids.iter().any(|id| *id > 1 << 52));
+            assert!(ids.iter().any(|id| *id < 1 << 52));
+        }
+
+        #[test]
+        fn id_in_use_is_rejected() {
+            for old in [
+                rule_from("192.0.2.1/32", None),
+                rule_from("192.0.2.1/32", Some(60)),
+                // Not installed now
+                scheduled(rule_from("192.0.2.1/32", None)),
+            ] {
+                for new in [
+                    rule_from("192.0.2.1/32", None),
+                    rule_from("192.0.2.2/32", None),
+                    egress(rule_from("192.0.2.2/32", None)),
+                ] {
+                    let (mut service, maps, _rx) = service_with_maps();
+                    let id = Some(1);
+                    let old = old.clone();
+                    service.add_rule(AddRuleParams { id, ..old }).unwrap();
+                    let before = sources(&maps);
+                    let new = AddRuleParams { id, ..new };
+                    let e = service.add_rule(new.clone()).unwrap_err().to_string();
+                    assert_eq!(e, "Rule ID 1 is already in use on this node");
+                    let batch = vec![(new.clone(), RuleOrigin::New)];
+                    let result = service.add_rules_batch(batch, new.direction);
+                    assert_eq!(result[0].error.as_deref(), Some(e.as_str()));
+                    assert_eq!(sources(&maps), before);
+                    let saved = service.state_store_for_test().load_rules().unwrap();
+                    assert_eq!(saved.len(), 1);
+                    assert_eq!(saved[0].params.src.as_deref(), Some("192.0.2.1/32"));
+                }
+            }
+        }
+
+        #[test]
+        fn id_is_free_again_once_the_rule_is_deleted() {
+            let (mut service, _maps, _rx) = service_with_maps();
+            for rule in [
+                rule_from("192.0.2.1/32", None),
+                scheduled(rule_from("192.0.2.1/32", None)),
+                egress(rule_from("192.0.2.1/32", Some(60))),
+            ] {
+                let direction = rule.direction;
+                let id = Some(1);
+                service.add_rule(AddRuleParams { id, ..rule }).unwrap();
+                service
+                    .delete_rule(DeleteRuleParams { direction, id: 1 })
+                    .unwrap();
+            }
+        }
+
+        #[test]
+        fn id_zero_is_rejected() {
+            let (mut service, _maps, _rx) = service_with_maps();
+            let mut rule = rule_from("192.0.2.1/32", None);
+            rule.id = Some(0);
+            assert!(service.add_rule(rule.clone()).is_err());
+            assert!(service.replace_rule(rule).is_err());
+        }
+
+        /// Deleting an ID in the wrong direction must not touch the rule, whose
+        /// timer and saved copy are found by ID alone.
+        #[test]
+        fn delete_in_the_other_direction_keeps_the_rule() {
+            let (mut service, maps, _rx) = service_with_maps();
+            let id = Some(1);
+            let ttl = rule_from("192.0.2.1/32", Some(60));
+            service.add_rule(AddRuleParams { id, ..ttl }).unwrap();
+            let e = service
+                .delete_rule(DeleteRuleParams {
+                    direction: OUT,
+                    id: 1,
+                })
+                .unwrap_err();
+            assert!(e.to_string().contains("not found"), "{e}");
+            assert_eq!(service.list_managed_rules().len(), 1);
+            assert_eq!(sources(&maps), vec![(IN, [192, 0, 2, 1])]);
+            assert_eq!(saved_end(&service).len(), 1);
+        }
+
+        /// Its ID is in use, so there has to be a way to free it.
+        #[test]
+        fn saved_rule_that_is_not_installed_can_be_deleted() {
+            let (mut service, _maps, _rx) = service_with_maps();
+            let rule = rule_from("192.0.2.1/32", None);
+            let store = service.state_store_for_test();
+            store.save_rule(1, &rule, None).unwrap();
+            let params = AddRuleParams {
+                id: Some(1),
+                ..rule
+            };
+            assert!(service.add_rule(params.clone()).is_err());
+            service
+                .delete_rule(DeleteRuleParams {
+                    direction: IN,
+                    id: 1,
+                })
+                .unwrap();
+            service.add_rule(params).unwrap();
+        }
+
         #[test]
         fn test_ttl_rule_made_permanent() {
-            let (mut service, timer, removed) = replace_rule(
+            let (mut service, timer, maps) = replace_rule(
                 rule_from("192.0.2.1/32", Some(60)),
                 rule_from("192.0.2.1/32", None),
             );
             assert!(timer.is_none());
             assert!(service.list_managed_rules().is_empty());
-            // The entry is the new rule's now
-            assert!(removed.is_empty());
+            assert_eq!(sources(&maps), vec![(IN, [192, 0, 2, 1])]);
             // Even if the timer has fired already
             assert!(service.handle_timer_expiry(1).is_none());
             assert_eq!(saved_end(&service), vec![None]);
         }
 
-        /// The old rule must not stay without a timer.
+        /// The old rule must not stay next to the new one.
         #[test]
-        fn test_ttl_rule_replaced_by_one_for_another_address() {
-            let (service, timer, removed) = replace_rule(
-                rule_from("192.0.2.1/32", Some(60)),
-                rule_from("192.0.2.2/32", None),
-            );
-            assert!(timer.is_none());
-            assert!(service.list_managed_rules().is_empty());
-            assert_eq!(removed, vec![[192, 0, 2, 1]]);
+        fn test_rule_replaced_by_one_for_another_address() {
+            for old_ttl in [None, Some(60)] {
+                for new_ttl in [None, Some(600)] {
+                    let (service, timer, maps) = replace_rule(
+                        rule_from("192.0.2.1/32", old_ttl),
+                        rule_from("192.0.2.2/32", new_ttl),
+                    );
+                    match new_ttl {
+                        None => assert!(timer.is_none()),
+                        Some(_) => assert_about(timer, 600),
+                    }
+                    let managed = service.list_managed_rules().len();
+                    assert_eq!(managed, usize::from(new_ttl.is_some()));
+                    assert_eq!(sources(&maps), vec![(IN, [192, 0, 2, 2])]);
+                }
+            }
+        }
 
-            let (service, timer, removed) = replace_rule(
-                rule_from("192.0.2.1/32", Some(60)),
-                rule_from("192.0.2.2/32", Some(600)),
-            );
-            assert_about(timer, 600);
+        #[test]
+        fn test_rule_replaced_by_one_in_the_other_direction() {
+            for old_ttl in [None, Some(60)] {
+                let (service, timer, maps) = replace_rule(
+                    rule_from("192.0.2.1/32", old_ttl),
+                    egress(rule_from("192.0.2.1/32", None)),
+                );
+                assert!(timer.is_none());
+                assert!(service.list_managed_rules().is_empty());
+                assert_eq!(sources(&maps), vec![(OUT, [192, 0, 2, 1])]);
+                let saved = service.state_store_for_test().load_rules().unwrap();
+                assert_eq!(saved.len(), 1);
+                assert_eq!(saved[0].params.direction, OUT);
+            }
+        }
+
+        #[test]
+        fn test_replaced_rule_leaves_no_sni_or_mac_entry() {
+            let mut old = rule_from("192.0.2.1/32", None);
+            old.protocol = "tcp".to_string();
+            old.sni = Some("example.com".to_string());
+            old.src_mac = Some([2, 0, 0, 0, 0, 1]);
+            let (_, _, maps) = replace_rule(old.clone(), rule_from("192.0.2.1/32", None));
+            let removed = |m: &SharedMaps| {
+                let m = m.lock().unwrap();
+                (m.sni_deleted, m.mac_deleted)
+            };
+            assert_eq!(removed(&maps), (1, 1));
+            // The new rule's own entries stay
+            let (_, _, maps) = replace_rule(old.clone(), old);
+            assert_eq!(removed(&maps), (0, 0));
+        }
+
+        #[test]
+        fn test_failed_replacement_keeps_the_old_rule() {
+            let (mut service, maps, _rx) = service_with_maps();
+            let id = Some(1);
+            let old = rule_from("192.0.2.1/32", Some(60));
+            service.add_rule(AddRuleParams { id, ..old }).unwrap();
+            maps.lock().unwrap().full = true;
+            let new = egress(rule_from("192.0.2.2/32", None));
+            assert!(service.replace_rule(AddRuleParams { id, ..new }).is_err());
+            assert_eq!(sources(&maps), vec![(IN, [192, 0, 2, 1])]);
             assert_eq!(service.list_managed_rules().len(), 1);
-            assert_eq!(removed, vec![[192, 0, 2, 1]]);
+            assert_eq!(saved_end(&service).len(), 1);
         }
 
         #[test]
         fn test_inactive_scheduled_rule_made_permanent() {
-            let mut scheduled = rule_from("192.0.2.1/32", None);
-            scheduled.schedule = Some(mon_9_to_17());
-            let (service, timer, removed) =
-                replace_rule(scheduled, rule_from("192.0.2.2/32", None));
+            let (service, timer, maps) = replace_rule(
+                scheduled(rule_from("192.0.2.1/32", None)),
+                rule_from("192.0.2.2/32", None),
+            );
             assert!(timer.is_none());
             assert!(service.list_managed_rules().is_empty());
-            // It wasn't installed
-            assert!(removed.is_empty());
-        }
-
-        /// A rule in the other direction is another rule.
-        #[test]
-        fn test_ttl_rule_keeps_its_timer_if_another_direction_uses_its_id() {
-            let mut egress = rule_from("192.0.2.2/32", None);
-            egress.direction = Direction::Egress;
-            let mut service = PolicyService::new(Box::new(mock_for_add()));
-            let id = Some(1);
-            let ttl = rule_from("192.0.2.1/32", Some(60));
-            service.add_rule(AddRuleParams { id, ..ttl }).unwrap();
-            let egress = AddRuleParams { id, ..egress };
-            service
-                .add_rule_unattached(egress, RuleOrigin::New, None)
-                .unwrap();
-            assert_eq!(service.list_managed_rules().len(), 1);
+            assert_eq!(sources(&maps), vec![(IN, [192, 0, 2, 2])]);
         }
 
         // ── add_rule with TTL ────────────────────────────────────────────────

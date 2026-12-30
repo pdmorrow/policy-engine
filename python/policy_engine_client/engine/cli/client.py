@@ -673,7 +673,10 @@ class AddRuleOptions:
     actions: List[tuple] = field(
         default_factory=list
     )  # [(action, priority)] or [(action, priority, param_ms)]
+    # Picked by the engine if left out. The engine rejects an ID that is in use,
+    # unless `replace` is set.
     rule_id: Optional[int] = None
+    replace: bool = False
     sni: Optional[str] = None
     quic_version: Optional[str] = None
     src_mac: Optional[str] = None  # "aa:bb:cc:dd:ee:ff" or None for any
@@ -864,9 +867,21 @@ class PolicyClient:
             options: Rule configuration options
             direction: Traffic direction ("ingress" or "egress")
 
+        policy-client leaves rule IDs to the engine, so a rule with an ID is added
+        through the API instead.
+
         Returns:
             OperationResult indicating success/failure
         """
+        if options.rule_id is not None:
+            # Imported here because that module imports this one
+            from policy_engine_client.engine.graphql.client import GraphQLPolicyClient
+
+            api = GraphQLPolicyClient(
+                self.node, self.server_url, self.tls_ca_cert, self.tls_insecure
+            )
+            return api.add_rule(options, direction=direction, timeout=timeout)
+
         args = [
             "rule",
             "add",
@@ -886,9 +901,6 @@ class PolicyClient:
             args.extend(["--dport", str(options.dport)])
         if options.protocol:
             args.extend(["--proto", options.protocol])
-        if options.rule_id is not None:
-            args.extend(["--id", str(options.rule_id)])
-
         if options.sni:
             args.extend(["--sni", options.sni])
 

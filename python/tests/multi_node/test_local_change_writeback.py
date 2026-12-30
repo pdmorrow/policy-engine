@@ -19,7 +19,7 @@ This test exercises the write-back wiring end-to-end:
 2. Attach the XDP ingress program on that interface and push a baseline rule
    via the controller's GraphQL ``createRule`` mutation. Both the controller
    DB and the agent's policy engine now have the rule.
-3. From the agent host, run ``policy-client rule add --id <X>`` with an
+3. From the agent host, add a rule with ID <X> on the engine itself, with an
    explicit rule ID so we know exactly what to look for. The agent's change
    detector picks it up and forwards a ``LocalChangeReport``.
 4. Poll the controller until ``list_rules_for_node`` includes the new rule.
@@ -191,7 +191,7 @@ class TestLocalChangeWriteBack:
                 what=f"baseline rule {baseline_id} to appear on {node_name}",
             )
 
-            # 4. Out-of-band add via policy-client. Pin --id so we know what
+            # 4. Out-of-band add on the engine. Pin the ID so we know what
             #    to look for upstream. This is the change the controller
             #    must learn about via LocalChangeReport.
             local_id = _LOCAL_ADD_RULE_ID
@@ -207,10 +207,10 @@ class TestLocalChangeWriteBack:
                 direction="ingress",
             )
             assert add_result.success, (
-                f"local add via policy-client failed: {add_result.message}"
+                f"local add on the engine failed: {add_result.message}"
             )
             logger.info(
-                f"[{node_name}] Added rule id={local_id} out-of-band via policy-client"
+                f"[{node_name}] Added rule id={local_id} out-of-band on the engine"
             )
 
             # 5. Wait for controller to learn the new rule via LocalChange.

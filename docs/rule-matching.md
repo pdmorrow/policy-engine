@@ -22,6 +22,7 @@ For the high-level system picture (binaries, fleet controller, packaging) see
 - [Actions and the action loop](#actions-and-the-action-loop)
 - [MAC matching](#mac-matching)
 - [SNI matching](#sni-matching)
+- [Rule IDs](#rule-ids)
 - [Timed rules](#timed-rules)
 
 ---
@@ -867,6 +868,25 @@ the BPF tail call chosen by the dispatcher decides which inspector runs.
 
 ---
 
+## Rule IDs
+
+Each rule on a node has its own ID, whatever its direction. The engine and the
+fleet controller pick random IDs from 1 to 2^53 - 1. That range is large enough
+that rules on different nodes don't end up with the same ID in practice, and small
+enough that browsers show the IDs exactly. (JavaScript rounds larger numbers.
+Rules added by older versions keep their longer IDs, which event views in the
+browser may round.)
+
+`policy-client` has no option to set an ID. The API has one, `id` in
+`AddRuleInput`, for the fleet controller, which has to know a rule by the same ID as
+the node. An ID that is already in use on the node is rejected, unless `replace` is
+set: the new rule then takes the old one's place, also if its addresses or its
+direction differ. If the new rule can't be installed, the old one stays.
+
+IDs set through the API can still be the same on two nodes. The controller keeps
+such rules apart by node, so use the node and the rule ID together in queries,
+dashboards and alerts.
+
 ## Timed rules
 
 Policy rules can carry a lifecycle constraint — either a **TTL** (auto-remove
@@ -877,8 +897,8 @@ are mutually exclusive.
 
 Each rule has its own timer, so removals and window transitions happen when they
 are due. `addRules` treats these rules the same way as `addRule`.
-Adding a rule again under the ID of a managed rule in the same direction replaces
-it, including its TTL or schedule.
+Replacing a managed rule (see [Rule IDs](#rule-ids)) also replaces its TTL or
+schedule.
 
 ### TTL rules
 
@@ -975,7 +995,7 @@ lifecycle metadata (`ruleState`, `expiresAtMs`, `schedule`).
 
 ```bash
 policy-client rule managed-rules --direction ingress
-policy-client rule delete --direction ingress --id 9001   # removes from registry + BPF maps immediately
+policy-client rule delete --interface eth0 --direction ingress --id <ID>   # removes from registry + BPF maps immediately
 ```
 
 ```graphql

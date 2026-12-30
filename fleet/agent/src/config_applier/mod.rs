@@ -183,8 +183,11 @@ impl LocalPolicyClient for SpawnBlockingLocalClient {
 
     async fn add_rule_json(&self, rule_json: &str) -> Result<()> {
         let client = self.make_client();
-        let input: policy_engine_dev::AddRuleInput =
+        let mut input: policy_engine_dev::AddRuleInput =
             serde_json::from_str(rule_json).context("Failed to parse rule JSON")?;
+        // The rule may still be there, for example if an earlier push was applied
+        // only in part, or if a full restore could not flush its interface.
+        input.replace = true;
         tokio::task::spawn_blocking(move || client.add_rule(input))
             .await
             .context("spawn_blocking panicked")??
@@ -483,6 +486,7 @@ impl LocalPolicyClient for SpawnBlockingLocalClient {
                 protocol: format!("{:?}", r.protocol).to_lowercase(),
                 actions,
                 id: Some(r.rule_id),
+                replace: false,
                 sni: r.sni.clone(),
                 quic_version: r.quic_version.clone(),
                 src_mac: r.src_mac.clone(),
