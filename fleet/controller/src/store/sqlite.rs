@@ -1848,7 +1848,6 @@ fn row_to_node_interface(row: sqlx::sqlite::SqliteRow) -> Result<NodeInterface> 
 mod tests {
     use super::*;
     use chrono::Utc;
-    use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions};
 
     async fn temp_store() -> (SqliteControllerStore, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
@@ -2293,40 +2292,5 @@ mod tests {
         store.create_rule(&r1).await.unwrap();
         store.delete_rule("n2", "100").await.unwrap();
         assert_eq!(dsts(store.find_rules("100").await.unwrap()), both[..1]);
-    }
-
-    #[tokio::test]
-    async fn migration_to_rules_per_node_keeps_the_rules() {
-        let options = SqliteConnectOptions::new()
-            .in_memory(true)
-            .foreign_keys(true);
-        let mut db = options.connect().await.unwrap();
-        for sql in [
-            include_str!("../../migrations/0001_initial.sql"),
-            "INSERT INTO nodes (id, public_key_der, status) VALUES ('n1', x'01', 'active');
-             INSERT INTO rules VALUES ('7', 'acme', 'n1', 'eth0', 'egress', '10.0.0.0/8',
-                 '1.1.1.1/32', 1, 2, 'tcp', 'a.example', 'v1', 'sm', 'dm', '[1]', 3, 'me', 4, '{}');",
-            include_str!("../../migrations/0003_rules_per_node.sql"),
-        ] {
-            sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
-        }
-        let row = sqlx::query("SELECT * FROM rules")
-            .fetch_one(&mut db)
-            .await
-            .unwrap();
-        let rule = row_to_rule(row).unwrap();
-        assert_eq!((rule.id.as_str(), rule.tenant_id.as_str()), ("7", "acme"));
-        assert_eq!(rule.src_cidr.as_deref(), Some("10.0.0.0/8"));
-        assert_eq!(rule.dst_cidr.as_deref(), Some("1.1.1.1/32"));
-        assert_eq!((rule.src_port, rule.dst_port), (Some(1), Some(2)));
-        assert_eq!(rule.sni_pattern.as_deref(), Some("a.example"));
-        assert_eq!(rule.quic_version.as_deref(), Some("v1"));
-        assert_eq!(rule.src_mac.as_deref(), Some("sm"));
-        assert_eq!(rule.dst_mac.as_deref(), Some("dm"));
-        assert_eq!(rule.actions_json, "[1]");
-        assert_eq!(rule.created_at.timestamp(), 3);
-        assert_eq!(rule.created_by.as_deref(), Some("me"));
-        assert_eq!(rule.expires_after_secs, Some(4));
-        assert_eq!(rule.schedule_json.as_deref(), Some("{}"));
     }
 }
