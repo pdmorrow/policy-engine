@@ -32,7 +32,6 @@ const config: CodegenConfig = {
     },
     './src/gql/hooks.ts': {
       plugins: [
-        'typescript',
         'typescript-operations',
         'typescript-react-apollo',
       ],
