@@ -77,6 +77,7 @@ struct EventsQuery {
 /// Validate a `?token=…` against the same `ApiTokenStore` used by the
 /// `Authorization: Bearer …` middleware. Returns the unauthorized response
 /// to send back when validation fails.
+#[allow(clippy::result_large_err)] // The response is the error, and the caller returns it as is.
 async fn authorize_ws_token(
     bearer_state: &BearerAuthState,
     token: Option<&str>,
