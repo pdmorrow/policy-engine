@@ -3428,6 +3428,7 @@ dependencies = [
  "ctrlc",
  "env_logger",
  "futures-util",
+ "getrandom 0.2.17",
  "hkdf",
  "ipnetwork",
  "libbpf-cargo",

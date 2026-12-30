@@ -420,6 +420,8 @@ class GraphQLPolicyClient:
             input_data["dst"] = options.dst
         if options.rule_id is not None:
             input_data["id"] = str(options.rule_id)
+        if options.replace:
+            input_data["replace"] = True
         if options.sni:
             input_data["sni"] = options.sni
         if options.quic_version:

@@ -482,9 +482,10 @@ flow_inspect_key_from_flow_reversed(struct flow_inspect_key *k,
  * re-seed under the same rule_id would look like a live entry whose counters
  * went backwards, and the rule's traffic would be silently undercounted.
  *
- * rule_id stays 64-bit: auto-generated rule IDs are nanosecond timestamps
- * (PolicyService::add_rule_inner), so they do not fit in 32 bits and narrowing
- * would misattribute harvested counters to the wrong rule.
+ * rule_id stays 64-bit: generated rule IDs are random 53-bit numbers
+ * (random_rule_id in server/policy_service.rs), and older versions used
+ * nanosecond timestamps, so they do not fit in 32 bits and narrowing would
+ * misattribute harvested counters to the wrong rule.
  */
 struct flow_verdict {
   __u16 action;       /* ACTION_PASS or ACTION_DROP */

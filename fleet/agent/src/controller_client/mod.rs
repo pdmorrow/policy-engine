@@ -1878,6 +1878,7 @@ async fn do_fetch_state_snapshot(engine: &LocalEngine) -> Result<StateSnapshot> 
                 protocol: format!("{:?}", r.protocol).to_lowercase(),
                 actions,
                 id: Some(r.rule_id),
+                replace: false,
                 sni: r.sni.clone(),
                 quic_version: r.quic_version.clone(),
                 src_mac: r.src_mac.clone(),

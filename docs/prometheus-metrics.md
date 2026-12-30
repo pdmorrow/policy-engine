@@ -216,7 +216,9 @@ Labels: `rule_id` (numeric string), `direction` (`ingress` | `egress`)
 | `policy_engine_rule_packets_total` | counter | Packets matched by this rule |
 | `policy_engine_rule_bytes_total` | counter | Bytes matched by this rule |
 
-Rule IDs match the values in the GraphQL `rules` query and the web UI.
+Rule IDs match the values in the GraphQL `rules` query and the web UI. Rules on two
+nodes can have the same ID if it was set through the API, so group by `node_id` (or
+`instance`) as well as `rule_id`.
 Rules with zero matches are omitted.
 
 ### Per-L4-protocol counters

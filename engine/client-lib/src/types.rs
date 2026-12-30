@@ -328,7 +328,11 @@ pub struct AddRuleInput {
     pub dport: u16,
     pub protocol: String,
     pub actions: Vec<ActionInput>,
+    /// Only for the fleet controller's rules; otherwise leave it to the engine.
     pub id: Option<u64>,
+    /// If a rule with this `id` exists, replace it instead of failing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
     /// TLS SNI pattern to match (e.g., "example.com" or "*.example.com")
     pub sni: Option<String>,
     /// QUIC version filter ("any", "v1", "v2")

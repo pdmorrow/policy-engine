@@ -106,6 +106,11 @@ pub struct PersistedState {
 }
 
 impl PersistedState {
+    fn rule_direction(&self, id: u64) -> Option<Direction> {
+        let rule = self.rules.iter().find(|r| r.id == id)?;
+        Some(rule.params.direction)
+    }
+
     /// Change the entry of one interface, which is dropped once nothing is
     /// enabled on it.
     fn update_interface_features(
@@ -148,6 +153,8 @@ pub trait StateStore: Send + Sync {
     /// Remove all persisted rules for `direction` (called on `flush_rules`).
     fn clear_rules(&self, direction: Direction) -> Result<()>;
     fn load_rules(&self) -> Result<Vec<PersistedRule>>;
+    /// The direction of the saved rule with this ID, or `None` if there is none.
+    fn rule_direction(&self, id: u64) -> Result<Option<Direction>>;
 
     // ── Attachments ──────────────────────────────────────────────────────────
 
@@ -248,6 +255,10 @@ impl StateStore for InMemoryStateStore {
 
     fn load_rules(&self) -> Result<Vec<PersistedRule>> {
         Ok(self.state.lock().unwrap().rules.clone())
+    }
+
+    fn rule_direction(&self, id: u64) -> Result<Option<Direction>> {
+        Ok(self.state.lock().unwrap().rule_direction(id))
     }
 
     fn save_attachment(
@@ -450,6 +461,10 @@ impl StateStore for FileStateStore {
 
     fn load_rules(&self) -> Result<Vec<PersistedRule>> {
         Ok(self.state.lock().unwrap().rules.clone())
+    }
+
+    fn rule_direction(&self, id: u64) -> Result<Option<Direction>> {
+        Ok(self.state.lock().unwrap().rule_direction(id))
     }
 
     fn save_attachment(

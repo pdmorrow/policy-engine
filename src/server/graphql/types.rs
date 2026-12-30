@@ -459,9 +459,15 @@ pub struct AddRuleInput {
     /// Ordered list of actions to apply. Actions are processed by priority (lowest first).
     /// DROP immediately stops further action processing.
     pub actions: Vec<ActionInput>,
-    /// Optional rule ID (auto-generated if not specified)
-    /// Accepts either String or Int via GraphQL `ID` scalar
+    /// Rule ID, for the fleet controller, which has to know a rule by the same ID
+    /// as the node.  Leave it out otherwise: the engine then picks one that is
+    /// unique across nodes.  Rejected if it is already in use on this node, in
+    /// either direction, unless `replace` is set.
     pub id: Option<ID>,
+    /// If a rule with this `id` exists, replace it.
+    #[graphql(default = false)]
+    #[serde(default)]
+    pub replace: bool,
     /// TLS SNI pattern to match (e.g., "example.com" or "*.example.com")
     pub sni: Option<String>,
     /// QUIC version filter: "any", "v1", "v2", or omit for no filter

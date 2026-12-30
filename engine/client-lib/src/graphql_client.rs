@@ -736,6 +736,13 @@ impl PolicyClient {
             "id": input.id
         });
 
+        if input.replace {
+            input_obj
+                .as_object_mut()
+                .unwrap()
+                .insert("replace".to_string(), json!(true));
+        }
+
         if let Some(ref sni) = input.sni {
             input_obj
                 .as_object_mut()

@@ -176,6 +176,9 @@ policy-client rule add --direction egress --dst 8.8.8.8 --action pass:0
 
 The action format is `ACTION:PRIORITY` where priority determines evaluation order within a rule (lower number = higher priority). For LOG, an optional third field is the rate-limit in milliseconds: `log:0:5000` limits to one log per 5 seconds.
 
+The engine picks the rule's ID and prints it. See
+[Rule IDs](rule-matching.md#rule-ids).
+
 ### List Rules
 
 ```bash
@@ -878,6 +881,7 @@ detachAll
 
 addRule(direction, src, dst, sport, dport, protocol, actions, sni,
         quicVersion, srcMac, dstMac, expiresAfterSecs, scheduleWindow, scheduleTz)
+        # id, replace: for the fleet controller, see "Rule IDs" in rule-matching.md
 addRules(rules: [AddRuleInput!]!)
 deleteRule(direction, id, src)
 deleteRules(rules: [DeleteRuleInput!]!)
