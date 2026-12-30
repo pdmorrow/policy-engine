@@ -6,8 +6,8 @@ import { RuleOutput, OperationResult, fmtBytes, fmtCount } from './types.ts'
 import { getProtocolName } from './protocolMappings.ts'
 
 const DELETE_RULE = gql`
-  mutation DeleteRule($ruleId: ID!) {
-    deleteRule(ruleId: $ruleId) { success message }
+  mutation DeleteRule($ruleId: ID!, $nodeId: ID) {
+    deleteRule(ruleId: $ruleId, nodeId: $nodeId) { success message }
   }
 `
 
@@ -146,7 +146,7 @@ export default function RuleList({ rules, direction, nodeId, interfaceName, onRe
     if (!confirm('Delete this rule?')) return
     onPendingChange?.(true, 'delete_rule')
     try {
-      const result = await deleteRule({ variables: { ruleId } })
+      const result = await deleteRule({ variables: { ruleId, nodeId } })
       onRefetch()
       const dr = result.data?.deleteRule
       if (dr?.success === true) {

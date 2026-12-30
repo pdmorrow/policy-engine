@@ -1045,7 +1045,7 @@ async fn handle_rule_lifecycle_batch(
         });
 
         if event_type == "expired" && !rule_id.is_empty() {
-            match store.delete_rule(&rule_id).await {
+            match store.delete_rule(node_id, &rule_id).await {
                 Ok(()) => log::info!(
                     "Deleted TTL-expired rule {} from DB (node={})",
                     rule_id,

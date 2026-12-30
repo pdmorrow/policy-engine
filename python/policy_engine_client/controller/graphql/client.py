@@ -1027,14 +1027,19 @@ class ControllerClient:
         data = self._execute(query, {"input": input_obj})
         return data.get("createRulesMultiNode", [])
 
-    def delete_rule(self, rule_id: str) -> OperationResult:
-        """Delete a single rule from the controller (gated — blocks until the node confirms)."""
+    def delete_rule(
+        self, rule_id: str, node_id: Optional[str] = None
+    ) -> OperationResult:
+        """Delete a single rule from the controller (gated — blocks until the node confirms).
+
+        ``node_id`` is only needed if several nodes have a rule with this ID.
+        """
         query = """
-        mutation DeleteRule($ruleId: ID!) {
-            deleteRule(ruleId: $ruleId) { success message }
+        mutation DeleteRule($ruleId: ID!, $nodeId: ID) {
+            deleteRule(ruleId: $ruleId, nodeId: $nodeId) { success message }
         }
         """
-        data = self._execute(query, {"ruleId": rule_id})
+        data = self._execute(query, {"ruleId": rule_id, "nodeId": node_id})
         r = data["deleteRule"]
         return OperationResult(success=r["success"], message=r.get("message"))
 

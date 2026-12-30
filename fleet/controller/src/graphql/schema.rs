@@ -5,7 +5,7 @@ use async_graphql::{
     Context, EmptySubscription, InputObject, Object, Result, Schema, SimpleObject, ID,
 };
 use chrono::{DateTime, Utc};
-use std::sync::atomic::{AtomicU64, Ordering};
+use rand::Rng;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -69,20 +69,19 @@ fn parse_opt_rfc3339_epoch(s: Option<&str>) -> Result<Option<i64>> {
     }
 }
 
-/// Generate a timestamp-based numeric rule ID.
+/// A random rule ID that no node uses yet.
 ///
-/// Uses microseconds since epoch with an atomic counter to guarantee uniqueness
-/// even when called multiple times in the same microsecond.
-fn next_rule_id() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let us = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64;
-    let prev = COUNTER.fetch_max(us, Ordering::SeqCst);
-    let id = if prev >= us { prev + 1 } else { us };
-    COUNTER.store(id, Ordering::SeqCst);
-    id.to_string()
+/// Kept below 2^53 because the engine sends rule IDs to browsers as JSON numbers,
+/// which JavaScript rounds above that.  The engine picks the IDs of rules added
+/// on the node itself in the same way, see `random_rule_id` there.
+async fn new_rule_id(store: &Arc<dyn ControllerStore>) -> Result<String> {
+    loop {
+        // 0 means "no rule" to the engine.
+        let id = rand::thread_rng().gen_range(1..1u64 << 53).to_string();
+        if store.find_rules(&id).await?.is_empty() {
+            return Ok(id);
+        }
+    }
 }
 
 // ── Output types ─────────────────────────────────────────────────────────────
@@ -1485,7 +1484,7 @@ impl MutationRoot {
         let mut created = Vec::with_capacity(input.node_ids.len());
         for node_id in &input.node_ids {
             let rule = Rule {
-                id: next_rule_id(),
+                id: new_rule_id(store).await?,
                 tenant_id: principal.tenant_slug.clone(),
                 node_id: node_id.clone(),
                 interface_name: input.interface_name.clone(),
@@ -1546,7 +1545,7 @@ impl MutationRoot {
         ensure_node_in_tenant(store, &input.node_id, &principal.tenant_slug).await?;
 
         let rule = Rule {
-            id: next_rule_id(),
+            id: new_rule_id(store).await?,
             tenant_id: principal.tenant_slug.clone(),
             node_id: input.node_id.clone(),
             interface_name: input.interface_name,
@@ -1604,22 +1603,40 @@ impl MutationRoot {
 
     /// Delete a rule by ID.
     #[graphql(guard = "Require::new(\"rule:delete\")")]
-    async fn delete_rule(&self, ctx: &Context<'_>, rule_id: ID) -> Result<OperationResult> {
+    async fn delete_rule(
+        &self,
+        ctx: &Context<'_>,
+        rule_id: ID,
+        #[graphql(
+            desc = "The rule's node. Only needed if several nodes have a rule with this ID."
+        )]
+        node_id: Option<ID>,
+    ) -> Result<OperationResult> {
         let store = ctx.data::<Arc<dyn ControllerStore>>()?;
         let sessions = ctx.data::<Arc<NodeSessionManager>>()?;
         let pending = ctx.data::<Arc<PendingRegistry>>()?;
         let principal = ctx.data::<Arc<crate::rbac::Principal>>()?;
 
-        let rule = match store.get_rule(&rule_id).await? {
-            // Tenant-mismatch must be indistinguishable from "no such rule" —
-            // a cross-tenant rule_id guess must not surface the row's node_id.
-            Some(r) if r.tenant_id == principal.tenant_slug => r,
-            _ => {
-                return Ok(OperationResult::err(format!(
-                    "Rule not found: {}",
-                    rule_id.0
-                )))
-            }
+        // Tenant-mismatch must be indistinguishable from "no such rule" —
+        // a cross-tenant rule_id guess must not surface the row's node_id.
+        let mut rules = store.find_rules(&rule_id).await?;
+        rules.retain(|r| {
+            r.tenant_id == principal.tenant_slug
+                && node_id.as_ref().is_none_or(|n| r.node_id == n.0)
+        });
+        if rules.len() > 1 {
+            let nodes: Vec<&str> = rules.iter().map(|r| r.node_id.as_str()).collect();
+            return Ok(OperationResult::err(format!(
+                "Several nodes have a rule {}: {}. Say which one with nodeId.",
+                rule_id.0,
+                nodes.join(", ")
+            )));
+        }
+        let Some(rule) = rules.pop() else {
+            return Ok(OperationResult::err(format!(
+                "Rule not found: {}",
+                rule_id.0
+            )));
         };
 
         match drive_pending(
@@ -3269,6 +3286,80 @@ mod tests {
         let rules = data2["rules"].as_array().unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0]["srcCidr"], "10.0.0.0/8");
+    }
+
+    #[tokio::test]
+    async fn new_rule_ids_fit_a_javascript_number() {
+        let store: Arc<dyn ControllerStore> = Arc::new(InMemoryControllerStore::new());
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let id: u64 = new_rule_id(&store).await.unwrap().parse().unwrap();
+            assert!((1..1 << 53).contains(&id), "{id}");
+            ids.insert(id);
+        }
+        assert_eq!(ids.len(), 1000);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_rule_id_that_several_nodes_have_needs_the_node() {
+        let h = make_harness().await;
+        for node in ["n1", "n2"] {
+            register_auto_confirming_agent(&h, node).await;
+            h.store
+                .create_rule(&Rule {
+                    id: "100".to_string(),
+                    tenant_id: "default".to_string(),
+                    node_id: node.to_string(),
+                    interface_name: "eth0".to_string(),
+                    direction: "egress".to_string(),
+                    src_cidr: None,
+                    dst_cidr: None,
+                    src_port: None,
+                    dst_port: None,
+                    protocol: "any".to_string(),
+                    sni_pattern: None,
+                    quic_version: None,
+                    src_mac: None,
+                    dst_mac: None,
+                    actions_json: "[]".to_string(),
+                    created_at: Utc::now(),
+                    created_by: None,
+                    expires_after_secs: None,
+                    schedule_json: None,
+                })
+                .await
+                .unwrap();
+        }
+        let delete = |args: &'static str| {
+            let h = &h;
+            async move {
+                let query = format!("mutation {{ deleteRule({args}) {{ success message }} }}");
+                let res = h.schema.execute(&query).await;
+                assert!(res.errors.is_empty(), "{:?}", res.errors);
+                let result = res.data.into_json().unwrap()["deleteRule"].clone();
+                let left = h.store.find_rules("100").await.unwrap();
+                let nodes: Vec<String> = left.into_iter().map(|r| r.node_id).collect();
+                (result, nodes)
+            }
+        };
+        let (result, nodes) = delete(r#"ruleId: "100""#).await;
+        assert_eq!(result["success"], false);
+        let message = result["message"].as_str().unwrap();
+        assert!(message.contains("n1, n2"), "{message}");
+        assert_eq!(nodes, ["n1", "n2"]);
+
+        let (result, nodes) = delete(r#"ruleId: "100", nodeId: "n3""#).await;
+        assert_eq!(result["success"], false);
+        assert_eq!(nodes, ["n1", "n2"]);
+
+        let (result, nodes) = delete(r#"ruleId: "100", nodeId: "n1""#).await;
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(nodes, ["n2"]);
+
+        // Only one left, so the ID is enough
+        let (result, nodes) = delete(r#"ruleId: "100""#).await;
+        assert_eq!(result["success"], true, "{result}");
+        assert!(nodes.is_empty());
     }
 
     #[tokio::test]

@@ -495,9 +495,12 @@ pub trait ControllerStore: Send + Sync {
     async fn list_revoked_serials(&self) -> Result<Vec<Vec<u8>>>;
 
     // ── Rules (per-node, per-interface, per-direction) ──
+    // A rule is known by its node and its ID: nodes can have rules with the
+    // same ID.
     async fn create_rule(&self, rule: &Rule) -> Result<()>;
-    async fn delete_rule(&self, rule_id: &str) -> Result<()>;
-    async fn get_rule(&self, rule_id: &str) -> Result<Option<Rule>>;
+    async fn delete_rule(&self, node_id: &str, rule_id: &str) -> Result<()>;
+    /// The rules with this ID, on any node and in any tenant, ordered by node.
+    async fn find_rules(&self, rule_id: &str) -> Result<Vec<Rule>>;
     async fn list_rules_for_node(&self, node_id: &str) -> Result<Vec<Rule>>;
     async fn list_rules_for_interface(
         &self,
